@@ -167,4 +167,6 @@ public class BlockchainSystemNode extends BlockchainSimulationObject implements 
     public PropagationStrategy<Block> getBlockPropagationStrategy() { return _blockPropagationStrategy; }
     public BlockchainSystemNodeBehavior getBehavior() { return _behavior; }
     public MiningProcess getMiningProcess() { return _miningProcess; }
+    /** The node's context, as handed to its behaviour (AK_v2 B.3: switching the attacker to honest mining). */
+    public BlockchainSystemNodeContext getContext() { return _context; }
 }

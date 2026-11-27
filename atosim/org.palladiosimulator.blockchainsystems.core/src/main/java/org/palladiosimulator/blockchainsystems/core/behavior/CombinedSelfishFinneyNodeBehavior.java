@@ -94,6 +94,18 @@ public class CombinedSelfishFinneyNodeBehavior extends BlockchainNodeObject
         return selfish.holdsRoundOpen(lastReorgTimestamp) || finney.holdsRoundOpen(lastReorgTimestamp);
     }
 
+    // AK_v2: the measured attempt of whichever sub-behaviour opened one (not used by the campaign).
+    @Override
+    public AttackAttempt getMeasuredAttempt() {
+        AttackAttempt a = selfish.getMeasuredAttempt();
+        return a != null ? a : finney.getMeasuredAttempt();
+    }
+
+    @Override
+    public boolean measuredAttemptHasWithheldBlocks() {
+        return selfish.measuredAttemptHasWithheldBlocks() || finney.measuredAttemptHasWithheldBlocks();
+    }
+
     @Override
     public void dispatchEvent(Event event) {
         selfish.dispatchEvent(event);

@@ -108,7 +108,8 @@ public abstract class ThreesimBlockchainSystemFactory {
                 params.getMaxBlockSize(),
                 params.getNetworkBandwidth(),
                 params.getTransactionGenerationMode(),
-                params.isStaticValidationDelayEnabled()
+                params.isStaticValidationDelayEnabled(),
+                params.getPostResolutionAttackerBehaviour()
         );
 
         ResourcePowerCalculator baseResourcePowerCalculator = getResourcePowerCalculator(networkCreationResult);

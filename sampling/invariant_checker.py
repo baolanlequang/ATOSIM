@@ -15,7 +15,7 @@ Each invariant's result includes which of these three cases it is, rather
 than silently treating a schema check as a full verification.
 
 Usage:
-    # Per-file invariants (1, 2, 3, 4, 6, 7, 8, 11, 12, 13; N/A 5) on each file, then check 3b
+    # Per-file invariants (1, 2, 3, 4, 6, 7, 8, 11, 12, 13, 14, 15; N/A 5) on each file, then check 3b
     # (check 3 passes at every alpha value among the inputs; needs files of two alpha values):
     python invariant_checker.py single result_run_A.json [result_run_B.json ...]
 
@@ -318,6 +318,16 @@ DIAG_KEYS = [
     "duplicateInvsIgnoredChainOrPoolAttacker", "duplicateInvsIgnoredKnownSetOnlyAttacker",
     "honestAdoptionDepthMax", "honestAdoptionDepthMedian", "honestNodesWithAdoptionReorg", "honestNodeCount",
 ]
+# AK_v2 keys (atosim-campaign-v2 on): checked when present, N/A-tolerant for older files.
+V2_DEPTH_KEYS = [
+    "displacedHonestMax", "displacedHonestMedian", "honestNodesAdoptedWithoutReorg", "displacedNetwork",
+    "displacedNetworkBeforeResolution", "attackForkPointHeight", "decisiveDepthHonest",
+]
+V2_DIAG_KEYS = V2_DEPTH_KEYS + [
+    "measuredAttemptState", "drainCount", "drainDurationMs", "attackerSwitchedToHonestAtMs",
+    "miningPendingInvariantViolationsNetwork", "miningPendingInvariantViolationsAttacker",
+    "droppedWithheldAtSwitch", "measuredAttemptWithheldAtResolution",
+]
 
 
 def check_invariant_11(doc):
@@ -384,6 +394,22 @@ def check_invariant_11(doc):
                 bad.append((i, "more nodes with an adoption reorg than honest nodes"))
         if i < len(d_list) and d_list[i] > 0 and (n_with is None or n_with < 1):
             bad.append((i, "D > 0 but no honest node received S through a recorded reorganization"))
+        # AK_v2: every v2 key present together; attempt state consistent with status; drain counters sane
+        if any(k in d for k in V2_DIAG_KEYS):
+            if any(k not in d for k in V2_DIAG_KEYS):
+                bad.append((i, "some AK_v2 keys missing")); continue
+            state = d["measuredAttemptState"]
+            if state not in (None, "OPEN", "ABANDONED", "ADOPTED"):
+                bad.append((i, f"unknown measuredAttemptState {state!r}"))
+            if st == "failure" and state != "ABANDONED":
+                bad.append((i, "failure although the measured attempt was not abandoned"))
+            if st == "success" and state is None:
+                bad.append((i, "success without a measured attempt"))
+            if d["drainCount"] < 0 or d["drainDurationMs"] < 0:
+                bad.append((i, "negative drain counter"))
+            # option (ii): blocks are dropped only at the switch to honest mining
+            if d["droppedWithheldAtSwitch"] < 0 or (d["droppedWithheldAtSwitch"] > 0 and d["attackerSwitchedToHonestAtMs"] is None):
+                bad.append((i, "droppedWithheldAtSwitch negative or set without a switch to honest mining"))
     return {
         "status": PASS if not bad else FAIL,
         "evidence": f"{len(diags)} rounds checked",
@@ -418,14 +444,30 @@ def check_invariant_12(doc):
 # Invariant 13: D <= honest adoption depth median <= max (AH_rate_depth_check)
 # ---------------------------------------------------------------------------
 def check_invariant_13(doc):
-    """Per success round: D <= honestAdoptionDepthMedian <= honestAdoptionDepthMax.
+    """Per success round, depth consistency (AH_rate_depth_check; rewritten for AK_v2 A.4).
 
-    D is attackerCausedChainReorganizationDepths (as in checks 8 and 11): the depth of the earliest
-    recorded reorganization, at any node, whose replacing chain contains S. The honest adoption
-    depths are, per honest node, the depth of that node's earliest reorganization containing S; the
-    earliest switch is the shallowest in practice (AH), so D should not exceed their median. A
-    success round with a null median or max is reported as a violation. N/A for result files
-    written before the depth fields existed.
+    Always (when the honest adoption depth fields exist): D <= honestAdoptionDepthMedian <= honestAdoptionDepthMax,
+    with D = attackerCausedChainReorganizationDepths, the decisive depth (honest nodes only from AK_v2 on).
+    A success round with a null median or max is a violation unless (AK_v2) no honest node needed a
+    reorganization (honestNodesWithAdoptionReorg == 0), in which case D must be 0 too.
+
+    AK_v2 keys present (direct displaced-block counts):
+      - none of displacedHonestMax/Median, displacedNetwork(BeforeResolution), attackForkPointHeight is null;
+      - 0 <= displacedHonestMedian <= displacedHonestMax;
+      - displacedHonestMax <= honestAdoptionDepthMax - 1 (blocks removed never exceed the literal old tip - ancestor,
+        AJ section 2), or displacedHonestMax == 0 when no honest node had an adoption reorganization;
+      - displacedHonestMax <= displacedNetworkBeforeResolution <= displacedNetwork (the per-node sets are anchored at
+        the split of the honest branch from the final attacker branch, the adoption reorganization's common ancestor,
+        not at the fork point F, and displacedNetwork is the size of their union -- AN_check13; so
+        displacedNetwork >= displacedHonestMax by construction, and the BeforeResolution part checks that every
+        per-node block was mined at or before the resolution time);
+      - a success displaced at least one honest block (displacedNetwork >= 1 and displacedHonestMax >= 1, D5),
+        unless every honest node adopted the attacker lineage without a reorganization
+        (honestNodesAdoptedWithoutReorg == honestNodeCount), in which case displacedHonestMax == 0;
+      - decisiveDepthHonest == D;
+      - in non-success rounds all seven v2 depth keys are null.
+    Information only (not a failure): rounds with (median - 1) != displacedHonestMedian and with (D - 1) !=
+    displacedHonestMax (the literal shift against the direct count). N/A for files without the depth fields.
     """
     sr = sim_result(doc)
     diags = sr.get("replicationDiagnostics")
@@ -435,20 +477,100 @@ def check_invariant_13(doc):
         return {"status": NA, "evidence": "honest adoption depth fields absent (older result file)", "note": None}
     if not isinstance(status_list, list) or not isinstance(d_list, list) or not (len(status_list) == len(d_list) == len(diags)):
         return {"status": FAIL, "evidence": "length mismatch between status, D and replicationDiagnostics", "note": None}
-    bad, n_succ = [], 0
+    v2 = "displacedHonestMax" in diags[0]
+    bad, n_succ, info_med, info_d = [], 0, 0, 0
     for i, (st, dv, d) in enumerate(zip(status_list, d_list, diags)):
+        d = d or {}
         if st != "success":
+            if v2 and any(d.get(k) is not None for k in V2_DEPTH_KEYS):
+                bad.append((i, "AK_v2 depth fields set although status != success"))
             continue
         n_succ += 1
-        med, mx = (d or {}).get("honestAdoptionDepthMedian"), (d or {}).get("honestAdoptionDepthMax")
+        med, mx, n_with = d.get("honestAdoptionDepthMedian"), d.get("honestAdoptionDepthMax"), d.get("honestNodesWithAdoptionReorg")
         if med is None or mx is None:
-            bad.append((i, f"D={dv}, median={med}, max={mx} (null)"))
+            if not (v2 and n_with == 0 and dv == 0):
+                bad.append((i, f"D={dv}, median={med}, max={mx} (null)"))
         elif not (dv <= med <= mx):
             bad.append((i, f"D={dv}, median={med}, max={mx}"))
+        if not v2:
+            continue
+        dmx, dmed = d.get("displacedHonestMax"), d.get("displacedHonestMedian")
+        dnet, dnet0, fh = d.get("displacedNetwork"), d.get("displacedNetworkBeforeResolution"), d.get("attackForkPointHeight")
+        if None in (dmx, dmed, dnet, dnet0, fh):
+            bad.append((i, "AK_v2 depth field null in a success round")); continue
+        if not (0 <= dmed <= dmx):
+            bad.append((i, f"displaced median {dmed} outside [0, max {dmx}]"))
+        if mx is not None and dmx > mx - 1:
+            bad.append((i, f"displacedHonestMax {dmx} > honestAdoptionDepthMax - 1 = {mx - 1}"))
+        if mx is None and dmx != 0:
+            bad.append((i, f"displacedHonestMax {dmx} although no honest node had an adoption reorganization"))
+        if not (dmx <= dnet0 <= dnet):
+            bad.append((i, f"not displacedHonestMax {dmx} <= displacedNetworkBeforeResolution {dnet0} <= displacedNetwork {dnet}"))
+        n_wo, n_honest = d.get("honestNodesAdoptedWithoutReorg"), d.get("honestNodeCount")
+        all_without_reorg = n_wo is not None and n_honest is not None and n_wo == n_honest
+        if all_without_reorg:
+            if dmx != 0:
+                bad.append((i, f"displacedHonestMax {dmx} although every honest node adopted without a reorganization"))
+        elif dnet < 1 or dmx < 1:
+            bad.append((i, f"success without any displaced honest block (displacedNetwork {dnet}, displacedHonestMax {dmx})"))
+        expected_d = dv if dv > 0 else None   # D = 0 in a success round only when no honest node reorganized
+        if d.get("decisiveDepthHonest") != expected_d:
+            bad.append((i, f"decisiveDepthHonest {d.get('decisiveDepthHonest')} != D {dv}"))
+        if med is not None and med - 1 != dmed:
+            info_med += 1
+        if dv > 0 and dv - 1 != dmx:
+            info_d += 1
+    info = f"; info: (median-1) != displaced median in {info_med}, (D-1) != displaced max in {info_d} success rounds" if v2 else ""
     return {
         "status": PASS if not bad else FAIL,
-        "evidence": f"{n_succ} success rounds checked",
+        "evidence": f"{n_succ} success rounds checked{info}",
         "note": None if not bad else f"{len(bad)} violation(s); first: round {bad[0][0]}: {bad[0][1]}",
+    }
+
+
+# ---------------------------------------------------------------------------
+# Invariant 14: exactly one pending mining event per mining node (AK_v2 item C)
+# ---------------------------------------------------------------------------
+def check_invariant_14(doc):
+    """Per round: replicationDiagnostics.miningPendingInvariantViolationsNetwork == 0 (and the attacker share
+    <= the network count). MiningProcessImpl counts every moment a mining node (not suspended by a
+    freeze-and-drain) was left without exactly one live pending mining event. N/A for files before AK_v2.
+    """
+    diags = sim_result(doc).get("replicationDiagnostics")
+    if not diags or not isinstance(diags[0], dict) or "miningPendingInvariantViolationsNetwork" not in diags[0]:
+        return {"status": NA, "evidence": "miningPendingInvariantViolations* absent (older result file)", "note": None}
+    bad = []
+    for i, d in enumerate(diags):
+        net, atk = (d or {}).get("miningPendingInvariantViolationsNetwork"), (d or {}).get("miningPendingInvariantViolationsAttacker")
+        if not isinstance(net, int) or not isinstance(atk, int) or net != 0 or not (0 <= atk <= net):
+            bad.append((i, net, atk))
+    return {
+        "status": PASS if not bad else FAIL,
+        "evidence": f"{len(diags)} rounds checked",
+        "note": None if not bad else f"{len(bad)} round(s) with violations; first: round {bad[0][0]} (network {bad[0][1]}, attacker {bad[0][2]})",
+    }
+
+
+# ---------------------------------------------------------------------------
+# Invariant 15: the measured attempt holds no withheld block when its outcome is resolved (AK_v2, Lan's
+# decision on B.2/B.3)
+# ---------------------------------------------------------------------------
+def check_invariant_15(doc):
+    """Per round: replicationDiagnostics.measuredAttemptWithheldAtResolution == 0. The monitor resolves the
+    measured attempt only once it holds no withheld block; the counter recounts, at every moment the outcome
+    became resolved, the attacker-mined blocks of the open measured attempt that no node had appended yet,
+    from the mined-block registry rather than from the behaviour's private state. N/A for older files.
+    """
+    diags = sim_result(doc).get("replicationDiagnostics")
+    if not diags or not isinstance(diags[0], dict) or "measuredAttemptWithheldAtResolution" not in diags[0]:
+        return {"status": NA, "evidence": "measuredAttemptWithheldAtResolution absent (older result file)", "note": None}
+    bad = [(i, (d or {}).get("measuredAttemptWithheldAtResolution")) for i, d in enumerate(diags)
+           if (d or {}).get("measuredAttemptWithheldAtResolution") != 0]
+    dropped = sum((d or {}).get("droppedWithheldAtSwitch") or 0 for d in diags)
+    return {
+        "status": PASS if not bad else FAIL,
+        "evidence": f"{len(diags)} rounds checked; withheld blocks of later attempts dropped at the switch: {dropped}",
+        "note": None if not bad else f"{len(bad)} round(s) resolved with withheld blocks of the measured attempt; first: round {bad[0][0]} ({bad[0][1]})",
     }
 
 
@@ -463,7 +585,9 @@ SINGLE_FILE_CHECKS = [
     ("8. D > 0 exactly when status is successful", check_invariant_8),
     ("11. replicationDiagnostics consistent (end rule, counts, depth fields)", check_invariant_11),
     ("12. no attacker block dropped as unpublishable", check_invariant_12),
-    ("13. D <= honest adoption depth median <= max (success rounds)", check_invariant_13),
+    ("13. depth consistency: D <= median <= max, direct displaced counts (success rounds)", check_invariant_13),
+    ("14. exactly one pending mining event per mining node", check_invariant_14),
+    ("15. measured attempt holds no withheld block at resolution", check_invariant_15),
 ]
 
 

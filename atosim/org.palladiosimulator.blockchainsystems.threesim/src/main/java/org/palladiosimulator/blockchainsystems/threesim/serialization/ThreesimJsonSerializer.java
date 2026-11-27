@@ -175,7 +175,10 @@ public class ThreesimJsonSerializer {
         sb.append(indent).append("  \"blockInterval\": ").append(p.getBlockInterval()).append(",\n");
         sb.append(indent).append("  \"nodeDegree\": ").append(p.getNodeDegree()).append(",\n");
         sb.append(indent).append("  \"maxBlockSize\": ").append(p.getMaxBlockSize()).append(",\n");
-        sb.append(indent).append("  \"networkBandwidth\": ").append(p.getNetworkBandwidth()).append("\n");
+        sb.append(indent).append("  \"networkBandwidth\": ").append(p.getNetworkBandwidth()).append(",\n");
+        // AK_v2 B.3: which post-resolution option produced this file
+        sb.append(indent).append("  \"postResolutionAttackerBehaviour\": ")
+                .append(jsonStr(p.getPostResolutionAttackerBehaviour().name().toLowerCase())).append("\n");
         sb.append(indent).append("}");
     }
 
@@ -252,6 +255,21 @@ public class ThreesimJsonSerializer {
           .append(", \"simulatedDurationMs\": ").append(d.simulatedDurationMs())
           .append(", \"miningSchedulesWhilePendingAttacker\": ").append(d.miningSchedulesWhilePendingAttacker())
           .append(", \"miningSchedulesWhilePendingNetwork\": ").append(d.miningSchedulesWhilePendingNetwork())
+          .append(", \"displacedHonestMax\": ").append(d.displacedHonestMax())
+          .append(", \"displacedHonestMedian\": ").append(d.displacedHonestMedian())
+          .append(", \"honestNodesAdoptedWithoutReorg\": ").append(d.honestNodesAdoptedWithoutReorg())
+          .append(", \"displacedNetwork\": ").append(d.displacedNetwork())
+          .append(", \"displacedNetworkBeforeResolution\": ").append(d.displacedNetworkBeforeResolution())
+          .append(", \"attackForkPointHeight\": ").append(d.attackForkPointHeight())
+          .append(", \"decisiveDepthHonest\": ").append(d.decisiveDepthHonest())
+          .append(", \"measuredAttemptState\": ").append(d.measuredAttemptState() == null ? "null" : "\"" + d.measuredAttemptState() + "\"")
+          .append(", \"drainCount\": ").append(d.drainCount())
+          .append(", \"drainDurationMs\": ").append(d.drainDurationMs())
+          .append(", \"attackerSwitchedToHonestAtMs\": ").append(d.attackerSwitchedToHonestAtMs())
+          .append(", \"miningPendingInvariantViolationsNetwork\": ").append(d.miningPendingInvariantViolationsNetwork())
+          .append(", \"miningPendingInvariantViolationsAttacker\": ").append(d.miningPendingInvariantViolationsAttacker())
+          .append(", \"droppedWithheldAtSwitch\": ").append(d.droppedWithheldAtSwitch())
+          .append(", \"measuredAttemptWithheldAtResolution\": ").append(d.measuredAttemptWithheldAtResolution())
           .append("}");
     }
 

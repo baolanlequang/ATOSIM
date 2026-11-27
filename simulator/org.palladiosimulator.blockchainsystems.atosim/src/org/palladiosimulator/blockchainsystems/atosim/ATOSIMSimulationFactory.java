@@ -40,6 +40,7 @@ import org.palladiosimulator.blockchainsystems.threesim.simulation.ThreesimMonte
 import org.palladiosimulator.blockchainsystems.threesim.simulation.ThreesimSingleSimulation;
 import org.palladiosimulator.blockchainsystems.threesim.simulation.ThreesimSimulationParameters;
 import org.palladiosimulator.blockchainsystems.threesim.simulation.TransactionGenerationMode;
+import org.palladiosimulator.blockchainsystems.threesim.simulation.PostResolutionAttackerBehaviour;
 
 public class ATOSIMSimulationFactory implements Simulation {
 
@@ -134,6 +135,9 @@ public class ATOSIMSimulationFactory implements Simulation {
                         : TransactionGenerationMode.MEMPOOL;
         boolean staticValidationDelayEnabled =
                 Boolean.parseBoolean(configuration.getOrDefault("staticValidationDelayEnabled", "true"));
+        // AK_v2 B.3: "honest" (campaign default, option (ii)) or "continue" (diagnostics only, option (i))
+        PostResolutionAttackerBehaviour postResolutionAttackerBehaviour =
+                PostResolutionAttackerBehaviour.fromConfig(configuration.get("postResolutionAttackerBehaviour"));
 
         AttackType attackType;
         Set<String> attackerNodeIds;
@@ -269,7 +273,8 @@ public class ATOSIMSimulationFactory implements Simulation {
                 maxBlockSize,
                 networkBandwidth,
                 transactionGenerationMode,
-                staticValidationDelayEnabled
+                staticValidationDelayEnabled,
+                postResolutionAttackerBehaviour
         );
     }
 

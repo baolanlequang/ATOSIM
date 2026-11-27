@@ -14,6 +14,33 @@ public class BehaviorUtils {
 
     public static final BehaviorUtils INSTANCE = new BehaviorUtils();
 
+    /** Height (genesis = 1) of the block with this hash in the node's chain, or -1 if the node does not hold it. */
+    public long heightOf(String hash, BlockchainSystemNodeContext context) {
+        if (hash == null) return -1;
+        Block b = context.getBlockchain().getBlock(hash);
+        return b != null ? context.getBlockchain().getPositionOfBlock(b) : -1;
+    }
+
+    /**
+     * AK_v2 B.3 option (ii), at the switch to honest mining: drop every block the attacker still withholds.
+     * The blocks are not published, distributed or appended anywhere (not even locally); they simply cease
+     * to exist. The private state is cleared, so the attacker mines on the public tip from now on. The
+     * measured attempt is resolved only once it holds no withheld block, so the dropped blocks can only
+     * belong to a later attempt.
+     *
+     * @return the number of dropped blocks
+     */
+    public int dropWithheldBlocks(AttackForkState state) {
+        int dropped = state.getPrivateChain().size();
+        while (!state.getPrivateChain().isEmpty()) {
+            state.removeFirstPending();
+        }
+        state.clearContestOnly();
+        state.setDeficit(0);
+        state.setOwnTipHash(null);
+        return dropped;
+    }
+
     public boolean appendBlockToBlockchain(Block block, BlockchainSystemNodeContext context) {
         AppendOutcome outcome = appendBlockToBlockchainDetailed(block, context);
         return outcome == AppendOutcome.INCLUDED || outcome == AppendOutcome.FORKING;

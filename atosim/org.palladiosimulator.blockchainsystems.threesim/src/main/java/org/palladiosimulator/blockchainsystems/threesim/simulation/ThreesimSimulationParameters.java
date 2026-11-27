@@ -25,6 +25,7 @@ public class ThreesimSimulationParameters {
     private final double networkBandwidth;
     private final TransactionGenerationMode transactionGenerationMode;
     private final boolean staticValidationDelayEnabled;
+    private final PostResolutionAttackerBehaviour postResolutionAttackerBehaviour;
 
     public ThreesimSimulationParameters(
             String configId,
@@ -48,6 +49,38 @@ public class ThreesimSimulationParameters {
             TransactionGenerationMode transactionGenerationMode,
             boolean staticValidationDelayEnabled
     ) {
+        this(configId, failureThroughputThreshold, shannonEntropyK, nakamotoCoefficientThreshold,
+                reliabilityObservationTimespan, attackType, combinedAttackEnabled, secondaryAttackType, attackerNodeIds,
+                attackerHashPower, gamma, deltaA, deltaB, confirmationDepth, blockInterval, nodeDegree, maxBlockSize,
+                networkBandwidth, transactionGenerationMode, staticValidationDelayEnabled,
+                PostResolutionAttackerBehaviour.HONEST);
+    }
+
+    public ThreesimSimulationParameters(
+            String configId,
+            double failureThroughputThreshold,
+            double shannonEntropyK,
+            double nakamotoCoefficientThreshold,
+            double reliabilityObservationTimespan,
+            AttackType attackType,
+            boolean combinedAttackEnabled,
+            AttackType secondaryAttackType,
+            Set<String> attackerNodeIds,
+            double attackerHashPower,
+            double gamma,
+            long deltaA,
+            long deltaB,
+            int confirmationDepth,
+            double blockInterval,
+            int nodeDegree,
+            int maxBlockSize,
+            double networkBandwidth,
+            TransactionGenerationMode transactionGenerationMode,
+            boolean staticValidationDelayEnabled,
+            PostResolutionAttackerBehaviour postResolutionAttackerBehaviour
+    ) {
+        this.postResolutionAttackerBehaviour = postResolutionAttackerBehaviour != null
+                ? postResolutionAttackerBehaviour : PostResolutionAttackerBehaviour.HONEST;
         this.configId = configId != null ? configId : "";
         this.failureThroughputThreshold = failureThroughputThreshold;
         this.shannonEntropyK = shannonEntropyK;
@@ -91,4 +124,5 @@ public class ThreesimSimulationParameters {
     public double getNetworkBandwidth() { return networkBandwidth; }
     public TransactionGenerationMode getTransactionGenerationMode() { return transactionGenerationMode; }
     public boolean isStaticValidationDelayEnabled() { return staticValidationDelayEnabled; }
+    public PostResolutionAttackerBehaviour getPostResolutionAttackerBehaviour() { return postResolutionAttackerBehaviour; }
 }

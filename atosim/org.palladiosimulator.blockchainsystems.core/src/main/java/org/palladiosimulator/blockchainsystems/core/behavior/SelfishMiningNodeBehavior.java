@@ -77,6 +77,10 @@ public class SelfishMiningNodeBehavior extends BlockchainNodeObject
 
     @Override
     public void onBlockValidated(Block block, boolean isValid, BlockchainSystemNodeContext context) {
+        if (miningHonestly) {
+            honest.onBlockValidated(block, isValid, context);
+            return;
+        }
         // Item 9: phase captured before/after via try-finally so every exit path (including the
         // early `return`s below, unchanged) still logs a transition if the phase actually moved --
         // this wrapper adds no new branch to the logic itself.
@@ -134,9 +138,13 @@ public class SelfishMiningNodeBehavior extends BlockchainNodeObject
 
     @Override
     public void onBlockMined(Block block, BlockchainSystemNodeContext context) {
+        if (miningHonestly) {
+            honest.onBlockMined(block, context);
+            return;
+        }
         AttackPhase phaseBefore = AttackForkState.computePhase(state);
         try {
-            state.recordMinedBlock(block);
+            state.recordMinedBlock(block, BehaviorUtils.INSTANCE.heightOf(block.getPreviousHash(), context));
 
             // If the attacker mines during a tie, that usually means the selfish miner can
             // immediately reveal remaining hidden blocks and try to secure the win.
@@ -166,6 +174,7 @@ public class SelfishMiningNodeBehavior extends BlockchainNodeObject
     @NotNull
     @Override
     public String onPreviousBlockSelection(BlockchainSystemNodeContext context) {
+        if (miningHonestly) return honest.onPreviousBlockSelection(context);
         // Always continue mining on top of my own last-authored block, published or not
         // (Algorithm 1's "mine at the head of the private chain"). Falling back to the
         // generic public-tip lookup here would pick arbitrarily between my own tip and a
@@ -209,7 +218,9 @@ public class SelfishMiningNodeBehavior extends BlockchainNodeObject
             context.getBlockPropagationStrategy().distribute(block);
 
             // Once we meaningfully adopt public progress, the prior hidden branch
-            // is no longer treated as our active private advantage.
+            // is no longer treated as our active private advantage. AK_v2 B.2: the attempt is
+            // ADOPTED if the block continues its lineage, otherwise ABANDONED (the abandonment site).
+            state.closeAttemptOnAdoption(block, context.getBlockchain(), now());
             resetPrivateState();
         }
     }
@@ -257,6 +268,12 @@ public class SelfishMiningNodeBehavior extends BlockchainNodeObject
         }
     }
 
+
+    // Current simulated time, or -1 when this behaviour runs as a sub-behaviour without its own context.
+    private long now() {
+        return getSimulationContext() != null ? getSimulationContext().getSystemClock().getCurrentTime() : -1;
+    }
+
     private int hiddenLead() {
         return state.hiddenLead();
     }
@@ -282,6 +299,27 @@ public class SelfishMiningNodeBehavior extends BlockchainNodeObject
 
     @Override
     public int getTrailingDeficit() { return state.getDeficit(); }
+
+    @Override
+    public AttackAttempt getMeasuredAttempt() { return state.getMeasuredAttempt(); }
+
+    @Override
+    public boolean measuredAttemptHasWithheldBlocks() { return state.measuredAttemptHasWithheldBlocks(); }
+
+    // AK_v2 B.3 option (ii): after the measured attempt is resolved the attacker mines honestly.
+    private boolean miningHonestly = false;
+
+    @Override
+    public int switchToHonestMining(BlockchainSystemNodeContext context) {
+        if (miningHonestly) return 0;
+        miningHonestly = true;
+        int dropped = BehaviorUtils.INSTANCE.dropWithheldBlocks(state);
+        context.getMiningProcess().restartMining();
+        return dropped;
+    }
+
+    @Override
+    public boolean isMiningHonestly() { return miningHonestly; }
 
     @Override
     public void dispatchEvent(Event event) {

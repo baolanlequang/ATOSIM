@@ -112,6 +112,10 @@ public class TrailStubbornMiningNodeBehavior extends BlockchainNodeObject
 
     @Override
     public void onBlockValidated(Block block, boolean isValid, BlockchainSystemNodeContext context) {
+        if (miningHonestly) {
+            honest.onBlockValidated(block, isValid, context);
+            return;
+        }
         AttackPhase phaseBefore = AttackForkState.computePhase(state);
         try {
             if (!isValid) {
@@ -151,7 +155,11 @@ public class TrailStubbornMiningNodeBehavior extends BlockchainNodeObject
                 if (state.getOwnTipHash() == null) {
                     // Synced until now: trail on the tip I was mining on (never set the deficit
                     // without checking it, AD 5.2).
-                    state.setOwnTipHash(context.getBlockchain().getPreferredTipOfLongestChains().getHash());
+                    Block oldTip = context.getBlockchain().getPreferredTipOfLongestChains();
+                    state.setOwnTipHash(oldTip.getHash());
+                    // AK_v2 A.1, decision T-1 (reading A): refusing a public block while synced is the
+                    // deviation that opens an attempt; its fork point is the tip I keep mining on.
+                    state.openAttemptAtRefusal(oldTip.getHash(), context.getBlockchain().getPositionOfBlock(oldTip), now());
                 }
                 state.clearContestOnly();
                 if (-delta > j) {
@@ -190,13 +198,17 @@ public class TrailStubbornMiningNodeBehavior extends BlockchainNodeObject
 
     @Override
     public void onBlockMined(Block block, BlockchainSystemNodeContext context) {
+        if (miningHonestly) {
+            honest.onBlockMined(block, context);
+            return;
+        }
         AttackPhase phaseBefore = AttackForkState.computePhase(state);
         try {
             long height = recordHeight(block, context);
             boolean wasTrailing = state.getDeficit() > 0;
             boolean wasWinningRace = state.isInContest() && state.getPrivateChain().isEmpty();
 
-            state.recordMinedBlock(block);
+            state.recordMinedBlock(block, height - 1);
             long delta = height - publicTipHeight;
 
             if (wasTrailing) {
@@ -241,6 +253,7 @@ public class TrailStubbornMiningNodeBehavior extends BlockchainNodeObject
     @NotNull
     @Override
     public String onPreviousBlockSelection(BlockchainSystemNodeContext context) {
+        if (miningHonestly) return honest.onPreviousBlockSelection(context);
         // Mine on my own last-authored block, published or not, while I have one (ahead, in a
         // contest, or trailing); otherwise on the public chain.
         if (state.getOwnTipHash() != null) {
@@ -332,8 +345,17 @@ public class TrailStubbornMiningNodeBehavior extends BlockchainNodeObject
             context.getTrxMemPool().removeTransactions(block.getTransactions());
             context.getBlockPropagationStrategy().distribute(block);
         }
+        // AK_v2 B.2 abandonment site (give-up at -Delta > j); also the adoption site of line ~131 when
+        // others extended my own branch. Without an own block of the attempt this discards the attempt:
+        // no outcome, a new attempt may open (decision T-5).
+        state.closeAttemptOnAdoption(block, context.getBlockchain(), now());
         resetPrivateState();
         context.getMiningProcess().restartMining();
+    }
+
+    // Current simulated time, or -1 when this behaviour runs as a sub-behaviour without its own context.
+    private long now() {
+        return getSimulationContext() != null ? getSimulationContext().getSystemClock().getCurrentTime() : -1;
     }
 
     /** Store a public block to keep the local view connected, without any strategy reaction. */
@@ -434,6 +456,27 @@ public class TrailStubbornMiningNodeBehavior extends BlockchainNodeObject
 
     @Override
     public long getDroppedUnpublishableBlockCount() { return droppedUnpublishable; }
+
+    @Override
+    public AttackAttempt getMeasuredAttempt() { return state.getMeasuredAttempt(); }
+
+    @Override
+    public boolean measuredAttemptHasWithheldBlocks() { return state.measuredAttemptHasWithheldBlocks(); }
+
+    // AK_v2 B.3 option (ii): after the measured attempt is resolved the attacker mines honestly.
+    private boolean miningHonestly = false;
+
+    @Override
+    public int switchToHonestMining(BlockchainSystemNodeContext context) {
+        if (miningHonestly) return 0;
+        miningHonestly = true;
+        int dropped = BehaviorUtils.INSTANCE.dropWithheldBlocks(state);
+        context.getMiningProcess().restartMining();
+        return dropped;
+    }
+
+    @Override
+    public boolean isMiningHonestly() { return miningHonestly; }
 
     @Override
     public void dispatchEvent(Event event) {

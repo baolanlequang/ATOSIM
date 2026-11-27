@@ -17,6 +17,10 @@ public class ChainReorganizedTraceEvent implements TraceEvent {
     private final long _commonAncestorHeight;
     private final Set<OldCanonicalTip> _oldCanonicalTips;
     private final List<ChainBlock> _replacingChainBlocks;
+    // AK_v2 A.2: the node's preferred tip (earliest-validated longest tip, the tip it mined on) just
+    // before this append, and its height. Null / -1 when constructed without it.
+    private final Block _preferredTipBefore;
+    private final long _preferredTipBeforeHeight;
 
     public ChainReorganizedTraceEvent(
             long occurrenceTime,
@@ -27,6 +31,23 @@ public class ChainReorganizedTraceEvent implements TraceEvent {
             Set<OldCanonicalTip> oldCanonicalTips,
             List<ChainBlock> replacingChainBlocks
     ) {
+        this(occurrenceTime, newCanonicalTip, newCanonicalTipHeight, commonAncestor, commonAncestorHeight,
+                oldCanonicalTips, replacingChainBlocks, null, -1);
+    }
+
+    public ChainReorganizedTraceEvent(
+            long occurrenceTime,
+            Block newCanonicalTip,
+            long newCanonicalTipHeight,
+            Block commonAncestor,
+            long commonAncestorHeight,
+            Set<OldCanonicalTip> oldCanonicalTips,
+            List<ChainBlock> replacingChainBlocks,
+            Block preferredTipBefore,
+            long preferredTipBeforeHeight
+    ) {
+        _preferredTipBefore = preferredTipBefore;
+        _preferredTipBeforeHeight = preferredTipBeforeHeight;
         _occurrenceTime = occurrenceTime;
         _newCanonicalTip = newCanonicalTip;
         _newCanonicalTipHeight = newCanonicalTipHeight;
@@ -43,6 +64,9 @@ public class ChainReorganizedTraceEvent implements TraceEvent {
     public Block getCommonAncestor() { return _commonAncestor; }
     public long getCommonAncestorHeight() { return _commonAncestorHeight; }
     public Set<OldCanonicalTip> getOldCanonicalTips() { return _oldCanonicalTips; }
+    /** AK_v2 A.2: the node's preferred tip just before this reorganization (null if not recorded). */
+    public Block getPreferredTipBefore() { return _preferredTipBefore; }
+    public long getPreferredTipBeforeHeight() { return _preferredTipBeforeHeight; }
 
     /**
      * The blocks on the new canonical branch between the common ancestor (exclusive) and the new

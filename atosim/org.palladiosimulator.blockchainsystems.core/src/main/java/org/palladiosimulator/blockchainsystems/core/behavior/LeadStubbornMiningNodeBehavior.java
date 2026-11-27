@@ -77,6 +77,10 @@ public class LeadStubbornMiningNodeBehavior extends BlockchainNodeObject
 
     @Override
     public void onBlockValidated(Block block, boolean isValid, BlockchainSystemNodeContext context) {
+        if (miningHonestly) {
+            honest.onBlockValidated(block, isValid, context);
+            return;
+        }
         AttackPhase phaseBefore = AttackForkState.computePhase(state);
         try {
             if (!isValid) {
@@ -106,6 +110,10 @@ public class LeadStubbornMiningNodeBehavior extends BlockchainNodeObject
 
     @Override
     public void onBlockMined(Block block, BlockchainSystemNodeContext context) {
+        if (miningHonestly) {
+            honest.onBlockMined(block, context);
+            return;
+        }
         AttackPhase phaseBefore = AttackForkState.computePhase(state);
         try {
             // Selfish mining's own-mining rule is unchanged by L-stubborn: only the special case of
@@ -113,7 +121,7 @@ public class LeadStubbornMiningNodeBehavior extends BlockchainNodeObject
             // otherwise Alice always keeps mining privately without revealing.
             boolean wasWinningRace = state.isInContest() && state.getPrivateChain().isEmpty();
 
-            state.recordMinedBlock(block);
+            state.recordMinedBlock(block, BehaviorUtils.INSTANCE.heightOf(block.getPreviousHash(), context));
 
             if (wasWinningRace) {
                 publishAllHiddenBlocks(context);
@@ -141,6 +149,7 @@ public class LeadStubbornMiningNodeBehavior extends BlockchainNodeObject
     @NotNull
     @Override
     public String onPreviousBlockSelection(BlockchainSystemNodeContext context) {
+        if (miningHonestly) return honest.onPreviousBlockSelection(context);
         // Always continue mining on top of my own last-authored block, published or not.
         // Falling back to the generic public-tip lookup here would pick arbitrarily between
         // my own tip and a tied honest tip during a contest.
@@ -161,9 +170,17 @@ public class LeadStubbornMiningNodeBehavior extends BlockchainNodeObject
             context.getTrxMemPool().removeTransactions(block.getTransactions());
             context.getMiningProcess().restartMining();
             context.getBlockPropagationStrategy().distribute(block);
+            // AK_v2 B.2 abandonment site: ADOPTED if the block continues the attempt's lineage.
+            state.closeAttemptOnAdoption(block, context.getBlockchain(), now());
             resetPrivateState();
         }
     }
+
+    // Current simulated time, or -1 when this behaviour runs as a sub-behaviour without its own context.
+    private long now() {
+        return getSimulationContext() != null ? getSimulationContext().getSystemClock().getCurrentTime() : -1;
+    }
+
 
     /**
      * Publish the oldest hidden attacker block.
@@ -232,6 +249,27 @@ public class LeadStubbornMiningNodeBehavior extends BlockchainNodeObject
 
     @Override
     public int getTrailingDeficit() { return state.getDeficit(); }
+
+    @Override
+    public AttackAttempt getMeasuredAttempt() { return state.getMeasuredAttempt(); }
+
+    @Override
+    public boolean measuredAttemptHasWithheldBlocks() { return state.measuredAttemptHasWithheldBlocks(); }
+
+    // AK_v2 B.3 option (ii): after the measured attempt is resolved the attacker mines honestly.
+    private boolean miningHonestly = false;
+
+    @Override
+    public int switchToHonestMining(BlockchainSystemNodeContext context) {
+        if (miningHonestly) return 0;
+        miningHonestly = true;
+        int dropped = BehaviorUtils.INSTANCE.dropWithheldBlocks(state);
+        context.getMiningProcess().restartMining();
+        return dropped;
+    }
+
+    @Override
+    public boolean isMiningHonestly() { return miningHonestly; }
 
     @Override
     public void dispatchEvent(Event event) {

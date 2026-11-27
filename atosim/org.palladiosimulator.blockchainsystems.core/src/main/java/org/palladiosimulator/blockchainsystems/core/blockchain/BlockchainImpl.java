@@ -100,6 +100,11 @@ public class BlockchainImpl extends BlockchainNodeObject implements Blockchain {
         _blockchainElementsMap.put(block.getHash(), el);
         _length = pos;
 
+        // AK_v2 A.2: the preferred tip just before this append (same rule as
+        // getPreferredTipOfLongestChains: earliest-validated longest tip), taken before the set changes.
+        BlockchainElement preferredBefore = _longestChainsLastBlocks.stream()
+                .min(Comparator.comparingLong(BlockchainElement::getValidationSequence))
+                .orElse(prev);
         _longestChainsLastBlocks.remove(prev);
         LinkedHashSet<BlockchainElement> stale = new LinkedHashSet<>(_longestChainsLastBlocks);
         _longestChainsLastBlocks.clear();
@@ -111,7 +116,7 @@ public class BlockchainImpl extends BlockchainNodeObject implements Blockchain {
             HashSet<BlockchainElement> replacedBranches = new HashSet<>(stale);
             replacedBranches.add(prev);
             BlockchainElement commonAncestor = commonAncestor(replacedBranches);
-            logChainReorganized(el, commonAncestor, stale);
+            logChainReorganized(el, commonAncestor, stale, preferredBefore);
         }
 
         for (BlockchainElement be : stale) {
@@ -210,7 +215,8 @@ public class BlockchainImpl extends BlockchainNodeObject implements Blockchain {
                 getSimulationContext().getSystemClock().getCurrentTime(), block, pos, prev, type));
     }
 
-    private void logChainReorganized(BlockchainElement newTip, BlockchainElement commonAncestor, Set<BlockchainElement> oldTips) {
+    private void logChainReorganized(BlockchainElement newTip, BlockchainElement commonAncestor, Set<BlockchainElement> oldTips,
+                                     BlockchainElement preferredBefore) {
         List<ChainReorganizedTraceEvent.ChainBlock> replacingChainBlocks = new ArrayList<>();
         BlockchainElement cur = newTip;
         while (cur != null && cur != commonAncestor) {
@@ -228,7 +234,9 @@ public class BlockchainImpl extends BlockchainNodeObject implements Blockchain {
                 oldTips.stream()
                         .map(be -> new ChainReorganizedTraceEvent.OldCanonicalTip(be.getBlock(), be.getPosition()))
                         .collect(Collectors.toSet()),
-                replacingChainBlocks);
+                replacingChainBlocks,
+                preferredBefore.getBlock(),
+                preferredBefore.getPosition());
 
         if (!getTraceEventLogger().isEventTypeEnabled(ChainReorganizedTraceEvent.EVENT_TYPE)) return;
         getTraceEventLogger().logEvent(_lastChainReorganization);

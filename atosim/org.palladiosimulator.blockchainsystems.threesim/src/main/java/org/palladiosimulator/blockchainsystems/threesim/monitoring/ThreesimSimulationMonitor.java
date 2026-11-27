@@ -1,5 +1,6 @@
 package org.palladiosimulator.blockchainsystems.threesim.monitoring;
 
+import org.palladiosimulator.blockchainsystems.core.behavior.AttackAttempt;
 import org.palladiosimulator.blockchainsystems.core.behavior.AttackPhase;
 import org.palladiosimulator.blockchainsystems.core.behavior.AttackPhaseTransitionTraceEvent;
 import org.palladiosimulator.blockchainsystems.core.behavior.UnpublishedBlockCounter;
@@ -13,6 +14,8 @@ import org.palladiosimulator.blockchainsystems.core.blockchain.BlockTypeChangedT
 import org.palladiosimulator.blockchainsystems.core.blockchain.ChainReorganizedTraceEvent;
 import org.palladiosimulator.blockchainsystems.core.common.abstractions.TraceEvent;
 import org.palladiosimulator.blockchainsystems.core.common.abstractions.TraceEventLogOrigin;
+import org.palladiosimulator.blockchainsystems.core.eventcoordination.EventCoordinatorAware;
+import org.palladiosimulator.blockchainsystems.core.eventcoordination.EventCoordinatorImpl;
 import org.palladiosimulator.blockchainsystems.core.geography.GeographicalRegions;
 import org.palladiosimulator.blockchainsystems.core.mining.BlockMinedTraceEvent;
 import org.palladiosimulator.blockchainsystems.core.mining.MiningProcessImpl;
@@ -24,6 +27,7 @@ import org.palladiosimulator.blockchainsystems.core.utils.CounterMap;
 import org.palladiosimulator.blockchainsystems.threesim.behavior.BlockUtils;
 import org.palladiosimulator.blockchainsystems.threesim.metrics.calculators.TransactionThroughputCalculator;
 import org.palladiosimulator.blockchainsystems.threesim.simulation.AttackType;
+import org.palladiosimulator.blockchainsystems.threesim.simulation.PostResolutionAttackerBehaviour;
 import org.palladiosimulator.blockchainsystems.threesim.simulation.ThreesimSimulationParameters;
 import org.palladiosimulator.blockchainsystems.threesim.simulation.results.ChainReorganizationOccurrence;
 import org.palladiosimulator.blockchainsystems.threesim.simulation.results.EpisodeStatus;
@@ -43,7 +47,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.stream.Collectors;
 
-public class ThreesimSimulationMonitor implements SimulationMonitor {
+public class ThreesimSimulationMonitor implements SimulationMonitor, EventCoordinatorAware {
 
     private final LongestChainExceededMaxLengthCondition _maxBlockchainLengthCondition;
     private final double _failureThroughputThreshold;
@@ -170,6 +174,55 @@ public class ThreesimSimulationMonitor implements SimulationMonitor {
     private long _lastEventTimestamp = 0L;
     private long _lastReorgTimestamp = 0L;
 
+    // ---- AK_v2 state (lineage-based outcome of the measured attempt; see shouldTerminateV2) ----
+    // Decision E-2: only reorganizations at honest nodes count for the episode (quiet window, decisive D).
+    private long _lastHonestReorgTimestamp = Long.MIN_VALUE;
+    // Every mined block of the round: parent, origin and mining time (withheld-block diagnostic; mining time
+    // also for displacedNetworkBeforeResolution).
+    private final Map<String, String> _minedParent = new HashMap<>();
+    private final Map<String, String> _minedOrigin = new HashMap<>();
+    private final Map<String, Long> _minedTime = new HashMap<>();
+    // The outcome currently held by every honest node (null: none) and since when.
+    private EpisodeStatus _heldOutcome = null;
+    private long _outcomeHeldSince = Long.MIN_VALUE;
+    // First time the measured attempt was resolved (success or failure), Long.MIN_VALUE if never.
+    private long _resolutionTime = Long.MIN_VALUE;
+    // Status decided at termination (v2 only).
+    private EpisodeStatus _finalStatus = null;
+    // Freeze-and-drain (B.1) and option (ii) bookkeeping, filled in by later v2 steps.
+    private int _drainCount = 0;
+    private long _drainDurationMs = 0L;
+    private Long _attackerSwitchedToHonestAtMs = null;
+    // Option (ii): withheld blocks the attacker dropped (never published) when it switched to honest mining.
+    private long _droppedWithheldAtSwitch = 0L;
+    // Withheld blocks of the measured attempt at the moments the outcome became resolved (summed over
+    // such moments). Counted independently of the behaviour's private state; must always be 0.
+    private long _measuredAttemptWithheldAtResolution = 0L;
+    private EventCoordinatorImpl _eventCoordinator = null;
+    // Cache of the lineage test (it walks every honest chain): recomputed only after a block was appended
+    // somewhere, a reorganization was recorded, or the measured attempt or its state changed.
+    private boolean _outcomeDirty = true;
+    private EpisodeStatus _cachedOutcome = null;
+    private int _cachedHolding = 0;
+    private AttackAttempt _cachedAttempt = null;
+    private AttackAttempt.State _cachedAttemptState = null;
+    // Per honest node (by id): the preferred tip the lineage test was last answered for, and the answer
+    // (honestNodesHoldingLineageCached); valid for _lineageCacheAttempt and _lineageCacheMinHeight only.
+    private final Map<String, String> _lineageTipByNode = new HashMap<>();
+    private final Map<String, Boolean> _lineageHeldByNode = new HashMap<>();
+    private AttackAttempt _lineageCacheAttempt = null;
+    private long _lineageCacheMinHeight = Long.MIN_VALUE;
+    // -Datosim.lineageRecompute: cache (default), full (the old walk of every honest chain), compare (both).
+    private static final String LINEAGE_RECOMPUTE = System.getProperty("atosim.lineageRecompute", "cache");
+    private long _lineageCompareChecks = 0L;
+    private long _lineageCompareMismatches = 0L;
+    private long _lineageCompareBlocksReported = -1L;
+    private List<BlockchainSystemNode> _attackerNodes = null;
+    private boolean _draining = false;
+    private long _drainStartTime = 0L;
+    private EpisodeStatus _drainOutcome = null;
+    private long _honestReorgAtDrainStart = Long.MIN_VALUE;
+
     // D5 episode-resolution state: true once shouldTerminate() has determined the round reached
     // a genuine converged stopping point on its own terms (the reorg quiescence-wait window, or
     // -- for AttackType.RACE -- its own confirmation-depth criterion), as opposed to being cut
@@ -278,10 +331,14 @@ public class ThreesimSimulationMonitor implements SimulationMonitor {
             _blocksProposedPerNode.increment(logOrigin.getId());
             _totalBlocksMined++;
             if (isAttacker(block.getOriginId())) _attackerBlocksMined++;
+            _minedParent.put(block.getHash(), block.getPreviousHash());
+            _minedOrigin.put(block.getHash(), block.getOriginId());
+            _minedTime.put(block.getHash(), e.getOccurrenceTime());
             _minedBlockActualSizes.add(block.getSize());
             _minedBlockTransactionCounts.add(block.getTransactions().size());
 
         } else if (BlockAppendedTraceEvent.EVENT_TYPE.equals(event.getEventType())) {
+            _outcomeDirty = true;
             BlockAppendedTraceEvent e = (BlockAppendedTraceEvent) event;
             addBlock(e.getAppendedBlockType(), e.getAppendedBlock(), logOrigin.getId(), e.getOccurrenceTime());
             recordBlockPropagation(e.getAppendedBlock(), logOrigin.getId(), e.getOccurrenceTime());
@@ -329,8 +386,10 @@ public class ThreesimSimulationMonitor implements SimulationMonitor {
 
         } else if (ChainReorganizedTraceEvent.EVENT_TYPE.equals(event.getEventType())) {
             ChainReorganizedTraceEvent reorgEvent = (ChainReorganizedTraceEvent) event;
+            _outcomeDirty = true;
             _chainReorganizations.add(new ChainReorganizationOccurrence(logOrigin.getId(), reorgEvent, isAttackerCaused(reorgEvent)));
             _lastReorgTimestamp = reorgEvent.getOccurrenceTime();
+            if (!isAttacker(logOrigin.getId())) _lastHonestReorgTimestamp = reorgEvent.getOccurrenceTime();
 
         } else if (AttackPhaseTransitionTraceEvent.EVENT_TYPE.equals(event.getEventType())) {
             AttackPhaseTransitionTraceEvent e = (AttackPhaseTransitionTraceEvent) event;
@@ -360,6 +419,308 @@ public class ThreesimSimulationMonitor implements SimulationMonitor {
 
     @Override
     public boolean shouldTerminate() {
+        if (isV2AttackType()) return shouldTerminateV2();
+        return legacyShouldTerminate();
+    }
+
+    // The attack types whose behaviours keep an AttackAttempt record (AK_v2 A.1). Every other type
+    // (NONE, FINNEY, RACE, MAJORITY, COMBINED_*) keeps the v1 end rule and status below unchanged.
+    private boolean isV2AttackType() {
+        AttackType t = _simulationParameters.getAttackType();
+        return t == AttackType.SELFISH_MINING || t == AttackType.LEAD_STUBBORN_MINING
+                || t == AttackType.TRAIL_STUBBORN_MINING || t == AttackType.EQUAL_FORK_STUBBORN_MINING;
+    }
+
+    /**
+     * AK_v2 end rule (B.2, E-2). The round ends once
+     *   (1) the measured attempt is resolved: it holds no withheld block (a withheld block is a pending
+     *       event that can still change the outcome, so until the attacker has published or abandoned it
+     *       by its own rules nothing is resolved), and then SUCCESS when every honest node's canonical
+     *       chain contains the attempt's first own block (its lineage), FAILURE when no honest node's
+     *       chain contains it and the attacker has ABANDONED the attempt; only then are the drain (B.1)
+     *       and the option (ii) switch applied;
+     *   (2) that outcome has held, without any reorganization at an honest node, for 0.5 block
+     *       intervals (reorganizations at the attacker node never end, decide or delay an episode);
+     *   (3) the measured attempt has no withheld (unpublished) blocks left.
+     * Otherwise it runs to the cap and is UNRESOLVED.
+     */
+    private boolean shouldTerminateV2() {
+        // B.1 freeze-and-drain: mining is stopped and the round waits until no block is in transmission
+        // or validation; then the outcome is judged again. It ends only if the drain changed nothing.
+        if (_draining) {
+            if (_eventCoordinator.hasPendingBlockWork()) {
+                return capReachedV2();
+            }
+            _draining = false;
+            // time of the last processed event (the last block work) minus the time of the last event
+            // before the freeze
+            _drainDurationMs += _lastEventTimestamp - _drainStartTime;
+            EpisodeStatus after = resolvedOutcome();
+            boolean honestReorgDuringDrain = _lastHonestReorgTimestamp != _honestReorgAtDrainStart;
+            if (after != null && after == _drainOutcome && !honestReorgDuringDrain && !withheldBlocksHoldRound()) {
+                return finishV2(after);
+            }
+            resumeMining();   // the in-flight blocks changed a view: continue the round as before
+        }
+        EpisodeStatus outcome = resolvedOutcome();
+        long now = _lastEventTimestamp;
+        if (outcome != _heldOutcome) {
+            if (outcome != null) _measuredAttemptWithheldAtResolution += countMeasuredAttemptWithheldBlocks();
+            _heldOutcome = outcome;
+            _outcomeHeldSince = now;
+        }
+        if (outcome != null && _resolutionTime == Long.MIN_VALUE) _resolutionTime = now;
+        // B.3 option (ii): once the measured attempt is resolved, the attacker mines honestly
+        if (outcome != null && _attackerSwitchedToHonestAtMs == null
+                && _simulationParameters.getPostResolutionAttackerBehaviour() == PostResolutionAttackerBehaviour.HONEST) {
+            switchAttackerToHonest(now);
+        }
+        if (outcome != null) {
+            long quietWindow = (long) (0.5 * _simulationParameters.getBlockInterval());
+            long quietFrom = Math.max(_outcomeHeldSince, _lastHonestReorgTimestamp);
+            if (now - quietFrom >= quietWindow && !withheldBlocksHoldRound()) {
+                if (_eventCoordinator == null || !_eventCoordinator.hasPendingBlockWork()) return finishV2(outcome);
+                startDrain(outcome);
+                return false;
+            }
+        }
+        return capReachedV2();
+    }
+
+    // B.3: option (ii) "honest": no attacker block may be withheld at the end; option (i) "continue":
+    // only the measured attempt's withheld blocks hold the round open (later attempts do not).
+    private boolean withheldBlocksHoldRound() {
+        if (_simulationParameters.getPostResolutionAttackerBehaviour() == PostResolutionAttackerBehaviour.HONEST) {
+            return getUnpublishedAttackerBlockCount() > 0;
+        }
+        return measuredAttemptHasWithheldBlocks();
+    }
+
+    private void switchAttackerToHonest(long now) {
+        for (BlockchainSystemNode node : _nodes) {
+            if (isAttacker(node.getId()) && node.getBehavior() instanceof UnpublishedBlockCounter c) {
+                _droppedWithheldAtSwitch += c.switchToHonestMining(node.getContext());
+            }
+        }
+        _attackerSwitchedToHonestAtMs = now;
+    }
+
+    // The outcome of the measured attempt, or null while it is unresolved. Not resolved while the measured
+    // attempt still holds a withheld block (Lan's decision on B.2/B.3): the attacker keeps following its
+    // strategy until it has published or abandoned every block of the attempt.
+    private EpisodeStatus resolvedOutcome() {
+        if (measuredAttemptHasWithheldBlocks()) return null;
+        return currentOutcome();
+    }
+
+    // Diagnostic for measuredAttemptWithheldAtResolution, independent of the behaviour's private chain: the
+    // attacker-mined blocks of the still-open measured attempt (its first block and its descendants in the
+    // mined-block registry) that no node's blockchain holds, i.e. that are still withheld (a published block
+    // is appended at the attacker itself before it is distributed). The node chains are asked directly:
+    // _blockAppearedAtNodes drops a block once it has reached every node, so it cannot tell "never
+    // appended" from "fully propagated".
+    private long countMeasuredAttemptWithheldBlocks() {
+        AttackAttempt m = getMeasuredAttempt();
+        if (m == null || m.getState() != AttackAttempt.State.OPEN || m.getFirstBlockHash() == null) return 0;
+        String first = m.getFirstBlockHash();
+        long n = 0;
+        for (Map.Entry<String, String> e : _minedOrigin.entrySet()) {
+            String hash = e.getKey();
+            if (!isAttacker(e.getValue())) continue;
+            if (!hash.equals(first) && !minedDescendantOf(hash, first)) continue;
+            boolean held = false;
+            for (BlockchainSystemNode node : _nodes) {
+                if (node.getBlockchain().hasBlockWithHash(hash)) { held = true; break; }
+            }
+            if (!held) n++;
+        }
+        return n;
+    }
+
+    private boolean finishV2(EpisodeStatus outcome) {
+        _finalStatus = outcome;
+        _quiescenceReached = true;
+        snapshotRoundDiagnostics();
+        return true;
+    }
+
+    private boolean capReachedV2() {
+        boolean maxExceeded = _maxBlockchainLengthCondition.hasLengthExceeded();
+        if (maxExceeded) {
+            snapshotRoundDiagnostics();
+            // as in v1: an unresolved round reports no reorganization depth
+            _chainReorganizations.clear();
+        }
+        return maxExceeded;
+    }
+
+    private void startDrain(EpisodeStatus outcome) {
+        _draining = true;
+        _drainCount++;
+        _drainStartTime = _lastEventTimestamp;
+        _drainOutcome = outcome;
+        _honestReorgAtDrainStart = _lastHonestReorgTimestamp;
+        for (BlockchainSystemNode node : _nodes) {
+            if (node.getMiningProcess() instanceof MiningProcessImpl mp) mp.suspend();
+            else node.getMiningProcess().stopMining();
+        }
+    }
+
+    private void resumeMining() {
+        for (BlockchainSystemNode node : _nodes) {
+            if (node.getMiningProcess() instanceof MiningProcessImpl mp) mp.resume();
+            else node.getMiningProcess().startMining();
+        }
+    }
+
+    @Override
+    public void bindEventCoordinator(EventCoordinatorImpl eventCoordinator) {
+        _eventCoordinator = eventCoordinator;
+    }
+
+    /** The round's measured attempt (first attempt with an own block) of the attacker node, or null. */
+    public AttackAttempt getMeasuredAttempt() {
+        for (BlockchainSystemNode node : attackerNodes()) {
+            if (node.getBehavior() instanceof UnpublishedBlockCounter c) {
+                AttackAttempt a = c.getMeasuredAttempt();
+                if (a != null && a.getFirstBlockHash() != null) return a;
+            }
+        }
+        return null;
+    }
+
+    private boolean measuredAttemptHasWithheldBlocks() {
+        for (BlockchainSystemNode node : attackerNodes()) {
+            if (node.getBehavior() instanceof UnpublishedBlockCounter c && c.measuredAttemptHasWithheldBlocks()) return true;
+        }
+        return false;
+    }
+
+    // The attacker nodes, collected once (the node set does not change within a round).
+    private List<BlockchainSystemNode> attackerNodes() {
+        if (_attackerNodes == null) {
+            _attackerNodes = new ArrayList<>();
+            for (BlockchainSystemNode node : _nodes) if (isAttacker(node.getId())) _attackerNodes.add(node);
+        }
+        return _attackerNodes;
+    }
+
+    // Height of the measured attempt's fork point F: as recorded by the attacker, else looked up in an
+    // honest node's chain, else 0 (walks then go down to genesis).
+    private long forkPointHeight(AttackAttempt m) {
+        if (m.getForkPointHeight() > 0) return m.getForkPointHeight();
+        for (BlockchainSystemNode node : _nodes) {
+            Block f = node.getBlockchain().getBlock(m.getForkPointHash());
+            if (f != null) return node.getBlockchain().getPositionOfBlock(f);
+        }
+        return 0;
+    }
+
+    // Honest nodes whose canonical chain holds the measured attempt's first own block (its lineage).
+    // AO_slow_corners / AP_recompute_cache: walking every honest chain on every recompute costs N x chain height
+    // per appended block, so by default the answer is cached per honest node together with the preferred tip it
+    // was computed for, and a node is walked again only when its tip changed other than by a one-block extension.
+    // The old full walk stays available: -Datosim.lineageRecompute=full uses it, =compare computes both, keeps
+    // the full result and reports any difference on stdout (diagnostic only, no recorded field changes).
+    private int honestNodesHoldingLineage(AttackAttempt m) {
+        switch (LINEAGE_RECOMPUTE) {
+            case "full":
+                return honestNodesHoldingLineageFull(m);
+            case "compare": {
+                int cached = honestNodesHoldingLineageCached(m);
+                int full = honestNodesHoldingLineageFull(m);
+                _lineageCompareChecks++;
+                if (cached != full) {
+                    _lineageCompareMismatches++;
+                    System.out.println("LINEAGE_COMPARE mismatch replication=" + _replicationId + " time=" + _lastEventTimestamp
+                            + " cached=" + cached + " full=" + full);
+                }
+                if (_totalBlocksMined != _lineageCompareBlocksReported) {
+                    _lineageCompareBlocksReported = _totalBlocksMined;
+                    System.out.println("LINEAGE_COMPARE block replication=" + _replicationId + " blocksMined=" + _totalBlocksMined
+                            + " time=" + _lastEventTimestamp + " checks=" + _lineageCompareChecks + " mismatches=" + _lineageCompareMismatches);
+                }
+                return full;
+            }
+            default:
+                return honestNodesHoldingLineageCached(m);
+        }
+    }
+
+    private int honestNodesHoldingLineageFull(AttackAttempt m) {
+        long minHeight = Math.max(1, forkPointHeight(m) + 1);
+        Set<String> first = Set.of(m.getFirstBlockHash());
+        int n = 0;
+        for (BlockchainSystemNode node : _nodes) {
+            if (!isAttacker(node.getId()) && canonicalChainContainsAny(node, first, minHeight)) n++;
+        }
+        return n;
+    }
+
+    // Same result as honestNodesHoldingLineageFull. Per honest node: if its preferred tip is the cached one, the
+    // cached answer stands; if the new tip's parent is the cached tip (the chain grew by one block), the answer is
+    // the cached one or "the new tip is the first block itself"; otherwise the node's chain is walked as before.
+    // The cache is dropped when the measured attempt or the walk's lower bound (F's height + 1) changes.
+    private int honestNodesHoldingLineageCached(AttackAttempt m) {
+        long minHeight = Math.max(1, forkPointHeight(m) + 1);
+        if (m != _lineageCacheAttempt || minHeight != _lineageCacheMinHeight) {
+            _lineageTipByNode.clear();
+            _lineageHeldByNode.clear();
+            _lineageCacheAttempt = m;
+            _lineageCacheMinHeight = minHeight;
+        }
+        String firstHash = m.getFirstBlockHash();
+        Set<String> first = Set.of(firstHash);
+        int n = 0;
+        for (BlockchainSystemNode node : _nodes) {
+            if (isAttacker(node.getId())) continue;
+            var chain = node.getBlockchain();
+            Block tip = chain.getPreferredTipOfLongestChains();
+            String cachedTip = _lineageTipByNode.get(node.getId());
+            boolean held;
+            if (tip.getHash().equals(cachedTip)) {
+                held = _lineageHeldByNode.get(node.getId());
+            } else if (cachedTip != null && cachedTip.equals(tip.getPreviousHash())) {
+                held = _lineageHeldByNode.get(node.getId())
+                        || (tip.getHash().equals(firstHash) && chain.getPositionOfBlock(tip) >= minHeight);
+            } else {
+                held = canonicalChainContainsAny(node, first, minHeight);
+            }
+            _lineageTipByNode.put(node.getId(), tip.getHash());
+            _lineageHeldByNode.put(node.getId(), held);
+            if (held) n++;
+        }
+        return n;
+    }
+
+    private int honestNodeCount() {
+        int n = 0;
+        for (BlockchainSystemNode node : _nodes) if (!isAttacker(node.getId())) n++;
+        return n;
+    }
+
+    /** B.2: SUCCESS / FAILURE of the measured attempt as the honest nodes hold it now, null if neither. */
+    private EpisodeStatus currentOutcome() {
+        AttackAttempt m = getMeasuredAttempt();
+        if (!_outcomeDirty && m == _cachedAttempt && (m == null || m.getState() == _cachedAttemptState)) return _cachedOutcome;
+        EpisodeStatus outcome = null;
+        int holding = 0;
+        if (m != null) {
+            holding = honestNodesHoldingLineage(m);
+            int honest = honestNodeCount();
+            if (honest > 0 && holding == honest) outcome = EpisodeStatus.SUCCESS;
+            else if (holding == 0 && m.getState() == AttackAttempt.State.ABANDONED) outcome = EpisodeStatus.FAILURE;
+        }
+        _cachedOutcome = outcome;
+        _cachedHolding = holding;
+        _cachedAttempt = m;
+        _cachedAttemptState = m != null ? m.getState() : null;
+        _outcomeDirty = false;
+        return outcome;
+    }
+
+    // v1 end rule (decisions Q2/Q3), unchanged; used for the attack types without an attempt record.
+    private boolean legacyShouldTerminate() {
         // Quiescence-wait termination: a reorg no longer ends the round on its own -- it must
         // first go quiet (no further reorg, from any node) for 0.5 x block_creation_interval of
         // simulated time before the current state is accepted as converged. Any new reorg resets
@@ -605,6 +966,10 @@ public class ThreesimSimulationMonitor implements SimulationMonitor {
     // set before this call, and the cap branch has already cleared _chainReorganizations.
     private void snapshotRoundDiagnostics() {
         if (_replicationDiagnostics != null) return;
+        if ("compare".equals(LINEAGE_RECOMPUTE)) {
+            System.out.println("LINEAGE_COMPARE summary replication=" + _replicationId + " checks=" + _lineageCompareChecks
+                    + " mismatches=" + _lineageCompareMismatches);
+        }
         long[] network = new long[4];
         long[] attacker = new long[4];
         for (BlockchainSystemNode node : _nodes) {
@@ -618,12 +983,18 @@ public class ThreesimSimulationMonitor implements SimulationMonitor {
             }
         }
         long schedulesWhilePendingNetwork = 0, schedulesWhilePendingAttacker = 0;
+        long pendingViolationsNetwork = 0, pendingViolationsAttacker = 0;
         for (BlockchainSystemNode node : _nodes) {
             if (!(node.getMiningProcess() instanceof MiningProcessImpl mp)) continue;
             schedulesWhilePendingNetwork += mp.getSchedulesWhilePending();
             if (isAttacker(node.getId())) schedulesWhilePendingAttacker += mp.getSchedulesWhilePending();
+            pendingViolationsNetwork += mp.getPendingInvariantViolations();
+            if (isAttacker(node.getId())) pendingViolationsAttacker += mp.getPendingInvariantViolations();
         }
         HonestAdoptionDepths depths = computeHonestAdoptionDepths();
+        DisplacedDepths displaced = computeDisplacedDepths();
+        ChainReorganizationOccurrence decisive = getDecisiveAttackerReorg();
+        AttackAttempt measured = isV2AttackType() ? getMeasuredAttempt() : null;
         _replicationDiagnostics = new ReplicationDiagnostics(
                 _attackerBlocksMined,
                 _totalBlocksMined,
@@ -636,7 +1007,18 @@ public class ThreesimSimulationMonitor implements SimulationMonitor {
                 getDroppedUnpublishableAttackerBlockCount(),
                 _lastEventTimestamp,
                 schedulesWhilePendingAttacker,
-                schedulesWhilePendingNetwork);
+                schedulesWhilePendingNetwork,
+                displaced.honestMax(), displaced.honestMedian(), displaced.adoptedWithoutReorg(),
+                displaced.network(), displaced.networkBeforeResolution(), displaced.forkPointHeight(),
+                decisive != null ? decisive.getEvent().getNewCanonicalTipHeight() - decisive.getEvent().getCommonAncestorHeight() : null,
+                measured != null ? measured.getState().name() : null,
+                _drainCount,
+                _drainDurationMs,
+                _attackerSwitchedToHonestAtMs,
+                pendingViolationsNetwork,
+                pendingViolationsAttacker,
+                _droppedWithheldAtSwitch,
+                _measuredAttemptWithheldAtResolution);
     }
 
     /** The frozen diagnostics; built on demand if the round ended without shouldTerminate() (event queue empty). */
@@ -649,6 +1031,11 @@ public class ThreesimSimulationMonitor implements SimulationMonitor {
     // on the round's single event thread between time slices). Behaviours that do not implement
     // UnpublishedBlockCounter (honest) never hold the round open.
     private boolean attackerHoldsRoundOpen() {
+        if (isV2AttackType()) {
+            // v2: the measured attempt exists and is not (yet) resolved, or still has withheld blocks
+            AttackAttempt m = getMeasuredAttempt();
+            return m != null && (resolvedOutcome() == null || withheldBlocksHoldRound());
+        }
         for (BlockchainSystemNode node : _nodes) {
             if (isAttacker(node.getId()) && node.getBehavior() instanceof UnpublishedBlockCounter counter
                     && counter.holdsRoundOpen(_lastReorgTimestamp)) {
@@ -869,6 +1256,7 @@ public class ThreesimSimulationMonitor implements SimulationMonitor {
     // getDecisiveAttackerReorg(), so all of them refer to the same block.
     public EpisodeStatus getEpisodeStatus() {
         if (!_quiescenceReached) return EpisodeStatus.UNRESOLVED;
+        if (isV2AttackType()) return _finalStatus;
         return findSurvivingAttackerBlockOnWitness() != null ? EpisodeStatus.SUCCESS : EpisodeStatus.FAILURE;
     }
 
@@ -907,6 +1295,14 @@ public class ThreesimSimulationMonitor implements SimulationMonitor {
     // contains any block of X. Returns the number of honest nodes whose outcome differs from the
     // witness's; quiescence requires 0. With X empty every outcome is "no", so this is 0.
     private int countHonestOutcomeDisagreement() {
+        if (isV2AttackType()) {
+            // v2: honest nodes on the minority side of "canonical chain holds the measured lineage"
+            AttackAttempt m = getMeasuredAttempt();
+            if (m == null) return 0;
+            currentOutcome();   // refreshes _cachedHolding if anything changed
+            int honest = honestNodeCount();
+            return Math.min(_cachedHolding, honest - _cachedHolding);
+        }
         Map<String, Long> xHeights = new HashMap<>();
         for (ChainReorganizationOccurrence occurrence : _chainReorganizations) {
             for (ChainReorganizedTraceEvent.ChainBlock chainBlock : occurrence.getEvent().getReplacingChainBlocks()) {
@@ -947,6 +1343,11 @@ public class ThreesimSimulationMonitor implements SimulationMonitor {
     // unless SUCCESS.
     public String getSurvivingAttackerBlockHash() {
         if (!_quiescenceReached) return null;
+        if (isV2AttackType()) {
+            // v2: S is the measured attempt's first own block, on every honest chain in a success round
+            AttackAttempt m = getMeasuredAttempt();
+            return _finalStatus == EpisodeStatus.SUCCESS && m != null ? m.getFirstBlockHash() : null;
+        }
         return findSurvivingAttackerBlockOnWitness();
     }
 
@@ -986,6 +1387,96 @@ public class ThreesimSimulationMonitor implements SimulationMonitor {
         return new HonestAdoptionDepths(depths.get(n - 1), median, n, honestNodeCount);
     }
 
+    /** AK_v2 A.2 direct displaced-block counts of a success round (all null otherwise). */
+    public record DisplacedDepths(Long honestMax, Double honestMedian, Integer adoptedWithoutReorg,
+                                  Long network, Long networkBeforeResolution, Long forkPointHeight) { }
+
+    /**
+     * AK_v2 A.2, success rounds of the attempt-based attack types only.
+     * Anchored where the honest branch splits from the final attacker branch, i.e. at the common ancestor of
+     * an honest node's adoption reorganization, not at the fork point F (AN_check13: F is the attacker's local
+     * tip and lies off the public branch when the attacker joined the losing side of a natural honest tie;
+     * the tie sibling at F's height then counts as displaced). F itself is still reported as forkPointHeight.
+     * (1) Per honest node: the blocks of its preferred chain just before its first reorganization whose
+     *     replacing chain contains the measured attempt's first own block (its adoption reorganization),
+     *     that lie above that reorganization's common ancestor and are not on the node's final canonical
+     *     chain. A node that took the lineage without a reorganization counts 0 (decision A.2) and is also
+     *     counted in adoptedWithoutReorg. Reported as max and median over all honest nodes.
+     * (2) Network-wide: the size of the union of the per-node sets of (1), so only blocks some honest node
+     *     actually held when it adopted the lineage count, and network >= max by construction; all of them,
+     *     and those mined at or before the first resolution time.
+     */
+    public DisplacedDepths computeDisplacedDepths() {
+        if (!isV2AttackType() || getEpisodeStatus() != EpisodeStatus.SUCCESS) {
+            return new DisplacedDepths(null, null, null, null, null, null);
+        }
+        AttackAttempt m = getMeasuredAttempt();
+        long fh = forkPointHeight(m);
+        String first = m.getFirstBlockHash();
+        // Each honest node's adoption reorganization: its first one whose replacing chain contains S.
+        Map<String, ChainReorganizedTraceEvent> adoptionOf = new HashMap<>();
+        for (ChainReorganizationOccurrence occ : _chainReorganizations) {
+            String nodeId = occ.getNodeId();
+            if (isAttacker(nodeId) || adoptionOf.containsKey(nodeId)) continue;
+            if (occ.getEvent().getReplacingChainBlocks().stream().anyMatch(cb -> first.equals(cb.getBlock().getHash()))) {
+                adoptionOf.put(nodeId, occ.getEvent());
+            }
+        }
+        List<Long> perNode = new ArrayList<>();
+        int withoutReorg = 0;
+        Set<String> displacedUnion = new HashSet<>();
+        for (BlockchainSystemNode node : _nodes) {
+            if (isAttacker(node.getId())) continue;
+            ChainReorganizedTraceEvent adoption = adoptionOf.get(node.getId());
+            if (adoption == null || adoption.getPreferredTipBefore() == null) {
+                if (adoption == null) withoutReorg++;
+                perNode.add(0L);
+                continue;
+            }
+            var chain = node.getBlockchain();
+            long anchor = adoption.getCommonAncestor() != null ? adoption.getCommonAncestorHeight() : fh;
+            Set<String> fin = new HashSet<>();
+            Block cur = chain.getPreferredTipOfLongestChains();
+            while (cur != null && chain.getPositionOfBlock(cur) > anchor) {
+                fin.add(cur.getHash());
+                cur = cur.getPreviousHash() != null ? chain.getBlock(cur.getPreviousHash()) : null;
+            }
+            long n = 0;
+            Block b = adoption.getPreferredTipBefore();
+            while (b != null && chain.hasBlockWithHash(b.getHash()) && chain.getPositionOfBlock(b) > anchor) {
+                if (!fin.contains(b.getHash())) {
+                    n++;
+                    displacedUnion.add(b.getHash());
+                }
+                b = b.getPreviousHash() != null ? chain.getBlock(b.getPreviousHash()) : null;
+            }
+            perNode.add(n);
+        }
+        long network = displacedUnion.size(), networkBefore = 0;
+        if (_resolutionTime != Long.MIN_VALUE) {
+            for (String hash : displacedUnion) {
+                Long t = _minedTime.get(hash);
+                if (t != null && t <= _resolutionTime) networkBefore++;
+            }
+        }
+        perNode.sort(null);
+        int k = perNode.size();
+        Long max = k > 0 ? perNode.get(k - 1) : null;
+        Double median = k == 0 ? null : (k % 2 == 1) ? (double) perNode.get(k / 2) : (perNode.get(k / 2 - 1) + perNode.get(k / 2)) / 2.0;
+        return new DisplacedDepths(max, median, withoutReorg, network, networkBefore, fh);
+    }
+
+    // True iff the mined block descends from the given block, following the round's mined-block parents.
+    private boolean minedDescendantOf(String hash, String ancestor) {
+        String h = _minedParent.get(hash);
+        while (h != null) {
+            if (h.equals(ancestor)) return true;
+            if (!_minedParent.containsKey(h)) return false;
+            h = _minedParent.get(h);
+        }
+        return false;
+    }
+
     // Q9 witness: the first honest node in _nodes. _nodes is ordered by the stable topology index
     // (ThreesimBlockchainSystemFactory sorts by it), so this is the lowest-index honest node.
     // Falls back to the first node only if every node is an attacker.
@@ -1006,10 +1497,12 @@ public class ThreesimSimulationMonitor implements SimulationMonitor {
         String survivor = getSurvivingAttackerBlockHash();
         if (survivor == null) return null;
         for (ChainReorganizationOccurrence occurrence : _chainReorganizations) {
+            // AK_v2 decision E-2: the decisive reorganization is taken from honest nodes only
+            if (isAttacker(occurrence.getNodeId())) continue;
             for (ChainReorganizedTraceEvent.ChainBlock chainBlock : occurrence.getEvent().getReplacingChainBlocks()) {
                 if (survivor.equals(chainBlock.getBlock().getHash())) return occurrence;
             }
         }
-        return null; // unreachable: S is taken from these same occurrences
+        return null; // a success whose lineage reached every honest node without a recorded reorganization
     }
 }
