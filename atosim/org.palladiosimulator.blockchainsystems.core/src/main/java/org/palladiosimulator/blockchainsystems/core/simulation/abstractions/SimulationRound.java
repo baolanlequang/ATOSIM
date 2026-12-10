@@ -29,6 +29,10 @@ public abstract class SimulationRound<M extends SimulationMonitor, R extends Sim
 
         eventCoordinator = new EventCoordinatorImpl(clock, monitor);
         context = new SimulationContextImpl(eventCoordinator, clock, traceEventLoggerContainer);
+        // AK_v2 B.1: a monitor that drains in-flight block work before judging the outcome needs the queue
+        if (monitor instanceof org.palladiosimulator.blockchainsystems.core.eventcoordination.EventCoordinatorAware aware) {
+            aware.bindEventCoordinator(eventCoordinator);
+        }
 
         setUpTraceEventSubscribers();
     }

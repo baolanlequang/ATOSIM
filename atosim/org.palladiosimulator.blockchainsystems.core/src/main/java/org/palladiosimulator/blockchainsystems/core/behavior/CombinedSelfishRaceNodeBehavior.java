@@ -8,10 +8,19 @@ import org.palladiosimulator.blockchainsystems.core.system.abstractions.Blockcha
 import org.palladiosimulator.blockchainsystems.core.system.abstractions.BlockchainSystemNodeContext;
 import org.palladiosimulator.blockchainsystems.core.transaction.abstractions.Transaction;
 
-public class CombinedSelfishRaceNodeBehavior extends BlockchainNodeObject implements BlockchainSystemNodeBehavior {
+import java.util.random.RandomGenerator;
+
+public class CombinedSelfishRaceNodeBehavior extends BlockchainNodeObject
+        implements BlockchainSystemNodeBehavior, BlockHashSeedable, UnpublishedBlockCounter {
 
     private final SelfishMiningNodeBehavior selfish = new SelfishMiningNodeBehavior();
     private final RaceMiningNodeBehavior race = new RaceMiningNodeBehavior();
+
+    @Override
+    public void setBlockHashGenerator(RandomGenerator generator) {
+        selfish.setBlockHashGenerator(generator);
+        race.setBlockHashGenerator(generator);
+    }
 
     @Override
     public void onNodeInitialized(BlockchainSystemNodeContext context) {
@@ -51,6 +60,50 @@ public class CombinedSelfishRaceNodeBehavior extends BlockchainNodeObject implem
     @Override
     public String onPreviousBlockSelection(BlockchainSystemNodeContext context) {
         return selfish.onPreviousBlockSelection(context);
+    }
+
+    // UnpublishedBlockCounter: both sub-behaviours record every mined block (onBlockMined calls
+    // both), so counts are combined with max, not summed. The round is held open if either
+    // sub-behaviour holds it open.
+    @Override
+    public int getUnpublishedBlockCount() {
+        return Math.max(selfish.getUnpublishedBlockCount(), race.getUnpublishedBlockCount());
+    }
+
+    @Override
+    public long getBranchStartTime() {
+        long x = selfish.getBranchStartTime(), y = race.getBranchStartTime();
+        if (x == NO_BRANCH) return y;
+        if (y == NO_BRANCH) return x;
+        return Math.min(x, y);
+    }
+
+    @Override
+    public boolean hasOpenContest() { return selfish.hasOpenContest() || race.hasOpenContest(); }
+
+    @Override
+    public int getTrailingDeficit() { return Math.max(selfish.getTrailingDeficit(), race.getTrailingDeficit()); }
+
+    @Override
+    public long getDroppedUnpublishableBlockCount() {
+        return selfish.getDroppedUnpublishableBlockCount() + race.getDroppedUnpublishableBlockCount();
+    }
+
+    @Override
+    public boolean holdsRoundOpen(long lastReorgTimestamp) {
+        return selfish.holdsRoundOpen(lastReorgTimestamp) || race.holdsRoundOpen(lastReorgTimestamp);
+    }
+
+    // AK_v2: the measured attempt of whichever sub-behaviour opened one (not used by the campaign).
+    @Override
+    public AttackAttempt getMeasuredAttempt() {
+        AttackAttempt a = selfish.getMeasuredAttempt();
+        return a != null ? a : race.getMeasuredAttempt();
+    }
+
+    @Override
+    public boolean measuredAttemptHasWithheldBlocks() {
+        return selfish.measuredAttemptHasWithheldBlocks() || race.measuredAttemptHasWithheldBlocks();
     }
 
     @Override

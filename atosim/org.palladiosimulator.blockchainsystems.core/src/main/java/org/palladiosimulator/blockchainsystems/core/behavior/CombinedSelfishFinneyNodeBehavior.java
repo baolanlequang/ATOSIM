@@ -8,10 +8,19 @@ import org.palladiosimulator.blockchainsystems.core.system.abstractions.Blockcha
 import org.palladiosimulator.blockchainsystems.core.system.abstractions.BlockchainSystemNodeContext;
 import org.palladiosimulator.blockchainsystems.core.transaction.abstractions.Transaction;
 
-public class CombinedSelfishFinneyNodeBehavior extends BlockchainNodeObject implements BlockchainSystemNodeBehavior {
+import java.util.random.RandomGenerator;
+
+public class CombinedSelfishFinneyNodeBehavior extends BlockchainNodeObject
+        implements BlockchainSystemNodeBehavior, BlockHashSeedable, UnpublishedBlockCounter {
 
     private final SelfishMiningNodeBehavior selfish = new SelfishMiningNodeBehavior();
     private final FinneyMiningNodeBehavior finney = new FinneyMiningNodeBehavior();
+
+    @Override
+    public void setBlockHashGenerator(RandomGenerator generator) {
+        selfish.setBlockHashGenerator(generator);
+        finney.setBlockHashGenerator(generator);
+    }
 
     @Override
     public void onNodeInitialized(BlockchainSystemNodeContext context) {
@@ -51,6 +60,50 @@ public class CombinedSelfishFinneyNodeBehavior extends BlockchainNodeObject impl
     @Override
     public String onPreviousBlockSelection(BlockchainSystemNodeContext context) {
         return selfish.onPreviousBlockSelection(context);
+    }
+
+    // UnpublishedBlockCounter: both sub-behaviours record every mined block (onBlockMined calls
+    // both), so counts are combined with max, not summed. The round is held open if either
+    // sub-behaviour holds it open.
+    @Override
+    public int getUnpublishedBlockCount() {
+        return Math.max(selfish.getUnpublishedBlockCount(), finney.getUnpublishedBlockCount());
+    }
+
+    @Override
+    public long getBranchStartTime() {
+        long x = selfish.getBranchStartTime(), y = finney.getBranchStartTime();
+        if (x == NO_BRANCH) return y;
+        if (y == NO_BRANCH) return x;
+        return Math.min(x, y);
+    }
+
+    @Override
+    public boolean hasOpenContest() { return selfish.hasOpenContest() || finney.hasOpenContest(); }
+
+    @Override
+    public int getTrailingDeficit() { return Math.max(selfish.getTrailingDeficit(), finney.getTrailingDeficit()); }
+
+    @Override
+    public long getDroppedUnpublishableBlockCount() {
+        return selfish.getDroppedUnpublishableBlockCount() + finney.getDroppedUnpublishableBlockCount();
+    }
+
+    @Override
+    public boolean holdsRoundOpen(long lastReorgTimestamp) {
+        return selfish.holdsRoundOpen(lastReorgTimestamp) || finney.holdsRoundOpen(lastReorgTimestamp);
+    }
+
+    // AK_v2: the measured attempt of whichever sub-behaviour opened one (not used by the campaign).
+    @Override
+    public AttackAttempt getMeasuredAttempt() {
+        AttackAttempt a = selfish.getMeasuredAttempt();
+        return a != null ? a : finney.getMeasuredAttempt();
+    }
+
+    @Override
+    public boolean measuredAttemptHasWithheldBlocks() {
+        return selfish.measuredAttemptHasWithheldBlocks() || finney.measuredAttemptHasWithheldBlocks();
     }
 
     @Override

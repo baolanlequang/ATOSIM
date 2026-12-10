@@ -1,6 +1,7 @@
 package org.palladiosimulator.blockchainsystems.core.behavior;
 
 import org.jetbrains.annotations.NotNull;
+import org.palladiosimulator.blockchainsystems.core.block.BlockBroadcastTraceEvent;
 import org.palladiosimulator.blockchainsystems.core.block.abstractions.Block;
 import org.palladiosimulator.blockchainsystems.core.common.BlockchainNodeObject;
 import org.palladiosimulator.blockchainsystems.core.common.abstractions.Event;
@@ -8,51 +9,49 @@ import org.palladiosimulator.blockchainsystems.core.system.abstractions.Blockcha
 import org.palladiosimulator.blockchainsystems.core.system.abstractions.BlockchainSystemNodeContext;
 import org.palladiosimulator.blockchainsystems.core.transaction.abstractions.Transaction;
 
-import java.util.ArrayList;
-import java.util.List;
-import java.util.UUID;
+import java.util.random.RandomGenerator;
 
 /**
- * Stronger lead-stubborn mining behavior with explicit private-branch and contest-state tracking.
+ * Lead-stubborn mining, a.k.a. "L-stubborn" (Nayak et al., "Stubborn Mining", Section 3.1).
  *
- * Main idea:
- * - the attacker prefers to preserve a one-block private advantage instead of reacting as aggressively
- *   as the selfish miner in every case
- * - when honest progress arrives and the attacker has exactly one hidden block, the attacker stays stubborn
- *   and keeps mining privately rather than immediately revealing
- * - when the attacker has larger hidden advantage, it reveals only enough to maintain pressure
+ * L-stubborn's entire deviation from selfish mining is a single rule: whenever the public
+ * chain catches up to any hidden lead of 1 or more, reveal exactly ONE block (matching the
+ * public chain's new length) instead of selfish mining's behavior of revealing everything at
+ * lead=2 or nothing at lead&gt;2. This keeps a tied fork alive with whatever hidden material
+ * remains, rather than winning outright or silently conceding ground. Every other transition
+ * (lead=0 adopt; own-mining behavior; the lead=0' win-on-own-block case) is unchanged from
+ * selfish mining.
  *
- * State:
+ * State (item 9: now held in the shared {@link AttackForkState}, see the `state` field below --
+ * semantics unchanged from when these were local fields):
  * - privateChain: attacker-mined blocks that are still hidden / unpublished
- * - inContestState: true when the attacker has already revealed some private branch material and is now
- *   in an active public contest
- * - publishedInCurrentContest: number of attacker blocks already revealed in the current public contest
+ * - ownTipHash: hash of the attacker's own most recently authored block, published or not
+ * - inContestState: true when the attacker has revealed part of its private branch and is
+ *   currently in a tied public contest
  *
- * Notes:
- * - It is intentionally conservative about transaction removal:
- *   only remove transactions after INCLUDED or FORKING append outcomes.
+ * Known anomaly, preserved as-is by item 9 (not adjudicated as bug or intentional -- a decision-
+ * logic change is explicitly out of scope for this refactor): unlike Selfish/Trail/Equal-fork's
+ * inTieState/inEqualForkContest, inContestState is never read to gate onBlockValidated's
+ * branching -- L-stubborn reveals exactly one block on every hiddenLead&gt;=1 case regardless of
+ * whether a contest is already active. It IS read once, in onBlockMined's wasWinningRace check
+ * below, just never used to change how a newly-validated block gets handled.
  */
-public class LeadStubbornMiningNodeBehavior extends BlockchainNodeObject implements BlockchainSystemNodeBehavior {
+public class LeadStubbornMiningNodeBehavior extends BlockchainNodeObject
+        implements BlockchainSystemNodeBehavior, BlockHashSeedable, UnpublishedBlockCounter {
 
     private final HonestBlockchainSystemNodeBehavior honest = new HonestBlockchainSystemNodeBehavior();
+    private RandomGenerator _blockHashGenerator;
+
+    @Override
+    public void setBlockHashGenerator(RandomGenerator generator) {
+        _blockHashGenerator = generator;
+    }
 
     /**
-     * Hidden attacker blocks that have been mined but not yet published.
-     * Index 0 is the next hidden block that would be published first.
+     * Item 9: shared private-branch/fork state -- replaces the privateChain/ownTipHash/
+     * inContestState/publishedInCurrentContest fields this class used to hold directly.
      */
-    private final List<Block> privateChain = new ArrayList<>();
-
-    /**
-     * True when the attacker has already revealed part of its private branch and is currently
-     * managing an ongoing public contest.
-     */
-    private boolean inContestState = false;
-
-    /**
-     * Number of attacker blocks revealed in the current contest.
-     * This is not the same thing as hidden lead.
-     */
-    private int publishedInCurrentContest = 0;
+    private final AttackForkState state = new AttackForkState();
 
     @Override
     public void onNodeInitialized(BlockchainSystemNodeContext context) {
@@ -78,62 +77,58 @@ public class LeadStubbornMiningNodeBehavior extends BlockchainNodeObject impleme
 
     @Override
     public void onBlockValidated(Block block, boolean isValid, BlockchainSystemNodeContext context) {
-        if (!isValid) {
+        if (miningHonestly) {
+            honest.onBlockValidated(block, isValid, context);
             return;
         }
+        AttackPhase phaseBefore = AttackForkState.computePhase(state);
+        try {
+            if (!isValid) {
+                return;
+            }
 
-        if (inContestState) {
-            handleBlockWhileInContest(block, context);
-            return;
-        }
+            int hiddenLead = hiddenLead();
 
-        int hiddenLead = hiddenLead();
+            // No hidden advantage -> behave honestly and reset.
+            if (hiddenLead == 0) {
+                adoptPublicBlockAndAbandonPrivateState(block, context);
+                return;
+            }
 
-        // No hidden advantage left -> behave honestly and reset.
-        if (hiddenLead == 0) {
-            adoptPublicBlockAndAbandonPrivateState(block, context);
-            return;
-        }
-
-        // Lead-stubborn behavior:
-        // with exactly one hidden block, do NOT reveal immediately.
-        // Stay private and keep mining to try to extend the lead.
-        if (hiddenLead == 1) {
-            // Intentionally do nothing here: keep mining privately.
-            return;
-        }
-
-        // With exactly two hidden blocks:
-        // reveal one block to begin/continue controlling the public contest,
-        // but preserve a one-block hidden advantage.
-        if (hiddenLead == 2) {
+            // L-stubborn's defining rule: for ANY hidden lead >= 1, reveal exactly one block to
+            // match the public chain's new length and keep the tied contest alive, instead of
+            // selfish mining's reveal-all-at-2 / reveal-nothing-beyond-2 behavior.
             boolean published = publishOneHiddenBlock(context);
             if (published) {
-                inContestState = true;
-                publishedInCurrentContest = 1;
+                state.setInContest(true);
+                state.incrementPublishedInCurrentContest();
             }
-            return;
-        }
-
-        // With more than two hidden blocks:
-        // reveal one block to maintain pressure, but keep the remaining advantage private.
-        boolean published = publishOneHiddenBlock(context);
-        if (published) {
-            inContestState = true;
-            publishedInCurrentContest++;
+        } finally {
+            AttackForkState.logPhaseTransitionIfChanged(getSimulationContext(), getTraceEventLogger(), state, phaseBefore);
         }
     }
 
     @Override
     public void onBlockMined(Block block, BlockchainSystemNodeContext context) {
-        privateChain.add(block);
+        if (miningHonestly) {
+            honest.onBlockMined(block, context);
+            return;
+        }
+        AttackPhase phaseBefore = AttackForkState.computePhase(state);
+        try {
+            // Selfish mining's own-mining rule is unchanged by L-stubborn: only the special case of
+            // winning an already-tied race outright (state 0', no remaining hidden material) reveals;
+            // otherwise Alice always keeps mining privately without revealing.
+            boolean wasWinningRace = state.isInContest() && state.getPrivateChain().isEmpty();
 
-        // If the attacker mines during an active contest, it can strengthen its position.
-        // For lead-stubborn behavior, do not always dump everything immediately;
-        // only publish all if the hidden branch has grown beyond a minimal preserved lead.
-        if (inContestState && hiddenLead() > 1) {
-            publishAllHiddenBlocks(context);
-            clearContestStateOnly();
+            state.recordMinedBlock(block, BehaviorUtils.INSTANCE.heightOf(block.getPreviousHash(), context));
+
+            if (wasWinningRace) {
+                publishAllHiddenBlocks(context);
+                clearContestStateOnly();
+            }
+        } finally {
+            AttackForkState.logPhaseTransitionIfChanged(getSimulationContext(), getTraceEventLogger(), state, phaseBefore);
         }
     }
 
@@ -142,7 +137,7 @@ public class LeadStubbornMiningNodeBehavior extends BlockchainNodeObject impleme
         var selection = context.getTransactionSelectionProcess().selectTransactionsForBlock(context);
 
         return context.getBlockFactory().createBlock(
-                UUID.randomUUID().toString(),
+                String.format("%016x%016x", _blockHashGenerator.nextLong(), _blockHashGenerator.nextLong()),
                 previousBlockHash,
                 context.getId(),
                 blockMinedAt,
@@ -154,39 +149,15 @@ public class LeadStubbornMiningNodeBehavior extends BlockchainNodeObject impleme
     @NotNull
     @Override
     public String onPreviousBlockSelection(BlockchainSystemNodeContext context) {
-        if (!privateChain.isEmpty()) {
-            return privateChain.get(privateChain.size() - 1).getHash();
+        if (miningHonestly) return honest.onPreviousBlockSelection(context);
+        // Always continue mining on top of my own last-authored block, published or not.
+        // Falling back to the generic public-tip lookup here would pick arbitrarily between
+        // my own tip and a tied honest tip during a contest.
+        if (state.getOwnTipHash() != null) {
+            return state.getOwnTipHash();
         }
 
         return honest.onPreviousBlockSelection(context);
-    }
-
-    /**
-     * Contest-state handler.
-     *
-     * Lead-stubborn interpretation:
-     * - if the attacker still has more than one hidden block, reveal one more block and keep contest pressure
-     * - if the attacker has exactly one hidden block left, stay stubborn and keep it private
-     * - if the attacker has no hidden blocks left, the contest is treated as lost locally and public progress is adopted
-     */
-    private void handleBlockWhileInContest(Block block, BlockchainSystemNodeContext context) {
-        int hiddenLead = hiddenLead();
-
-        if (hiddenLead > 1) {
-            boolean published = publishOneHiddenBlock(context);
-            if (published) {
-                publishedInCurrentContest++;
-            }
-            return;
-        }
-
-        if (hiddenLead == 1) {
-            // Preserve a one-block hidden advantage and keep mining privately.
-            // This is the core stubborn behavior.
-            return;
-        }
-
-        adoptPublicBlockAndAbandonPrivateState(block, context);
     }
 
     /**
@@ -199,9 +170,17 @@ public class LeadStubbornMiningNodeBehavior extends BlockchainNodeObject impleme
             context.getTrxMemPool().removeTransactions(block.getTransactions());
             context.getMiningProcess().restartMining();
             context.getBlockPropagationStrategy().distribute(block);
+            // AK_v2 B.2 abandonment site: ADOPTED if the block continues the attempt's lineage.
+            state.closeAttemptOnAdoption(block, context.getBlockchain(), now());
             resetPrivateState();
         }
     }
+
+    // Current simulated time, or -1 when this behaviour runs as a sub-behaviour without its own context.
+    private long now() {
+        return getSimulationContext() != null ? getSimulationContext().getSystemClock().getCurrentTime() : -1;
+    }
+
 
     /**
      * Publish the oldest hidden attacker block.
@@ -209,19 +188,22 @@ public class LeadStubbornMiningNodeBehavior extends BlockchainNodeObject impleme
      * @return true iff the block was meaningfully appended and removed from hidden state
      */
     private boolean publishOneHiddenBlock(BlockchainSystemNodeContext context) {
-        if (privateChain.isEmpty()) {
+        Block publish = state.peekNextToPublish();
+        if (publish == null) {
             return false;
         }
-
-        Block publish = privateChain.get(0);
 
         AppendOutcome outcome = BehaviorUtils.INSTANCE.appendBlockToBlockchainDetailed(publish, context);
 
         if (outcome == AppendOutcome.INCLUDED || outcome == AppendOutcome.FORKING) {
-            privateChain.remove(0);
+            state.removeFirstPending();
             context.getTrxMemPool().removeTransactions(publish.getTransactions());
             context.getMiningProcess().restartMining();
             context.getBlockPropagationStrategy().distribute(publish);
+            if (getTraceEventLogger().isEventTypeEnabled(BlockBroadcastTraceEvent.EVENT_TYPE)) {
+                getTraceEventLogger().logEvent(new BlockBroadcastTraceEvent(
+                        getSimulationContext().getSystemClock().getCurrentTime(), publish));
+            }
             return true;
         }
 
@@ -232,29 +214,62 @@ public class LeadStubbornMiningNodeBehavior extends BlockchainNodeObject impleme
      * Publish all remaining hidden attacker blocks in order.
      */
     private void publishAllHiddenBlocks(BlockchainSystemNodeContext context) {
-        while (!privateChain.isEmpty()) {
-            int sizeBefore = privateChain.size();
+        while (!state.getPrivateChain().isEmpty()) {
+            int sizeBefore = state.getPrivateChain().size();
             boolean published = publishOneHiddenBlock(context);
 
-            if (!published || privateChain.size() == sizeBefore) {
+            if (!published || state.getPrivateChain().size() == sizeBefore) {
                 break;
             }
         }
     }
 
     private int hiddenLead() {
-        return privateChain.size();
+        return state.hiddenLead();
     }
 
     private void clearContestStateOnly() {
-        inContestState = false;
-        publishedInCurrentContest = 0;
+        state.clearContestOnly();
     }
 
     private void resetPrivateState() {
-        privateChain.clear();
-        clearContestStateOnly();
+        state.reset();
     }
+
+    // UnpublishedBlockCounter: read-only views of `state` for the simulation monitor (end rule,
+    // diagnostics). No decision in this class reads them.
+    @Override
+    public int getUnpublishedBlockCount() { return state.getUnpublishedSuffix().size(); }
+
+    @Override
+    public long getBranchStartTime() { return state.getBranchStartTime(); }
+
+    @Override
+    public boolean hasOpenContest() { return state.isInContest(); }
+
+    @Override
+    public int getTrailingDeficit() { return state.getDeficit(); }
+
+    @Override
+    public AttackAttempt getMeasuredAttempt() { return state.getMeasuredAttempt(); }
+
+    @Override
+    public boolean measuredAttemptHasWithheldBlocks() { return state.measuredAttemptHasWithheldBlocks(); }
+
+    // AK_v2 B.3 option (ii): after the measured attempt is resolved the attacker mines honestly.
+    private boolean miningHonestly = false;
+
+    @Override
+    public int switchToHonestMining(BlockchainSystemNodeContext context) {
+        if (miningHonestly) return 0;
+        miningHonestly = true;
+        int dropped = BehaviorUtils.INSTANCE.dropWithheldBlocks(state);
+        context.getMiningProcess().restartMining();
+        return dropped;
+    }
+
+    @Override
+    public boolean isMiningHonestly() { return miningHonestly; }
 
     @Override
     public void dispatchEvent(Event event) {

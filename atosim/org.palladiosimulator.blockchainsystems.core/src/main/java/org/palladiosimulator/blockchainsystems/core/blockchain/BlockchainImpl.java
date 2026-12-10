@@ -9,8 +9,10 @@ import org.palladiosimulator.blockchainsystems.core.system.abstractions.Blockcha
 
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.stream.Collectors;
@@ -22,14 +24,19 @@ public class BlockchainImpl extends BlockchainNodeObject implements Blockchain {
 
     private final BlockchainElement _genesisBlock;
     private final int _numberOfRequiredSecurityConfirmations;
-    private final HashSet<BlockchainElement> _longestChainsLastBlocks;
+    private final LinkedHashSet<BlockchainElement> _longestChainsLastBlocks;
     private final HashMap<String, BlockchainElement> _blockchainElementsMap;
     private long _length;
+    private ChainReorganizedTraceEvent _lastChainReorganization;
+    // Assigned to each BlockchainElement as it's appended (see appendIncludedBlock/
+    // appendForkingBlock/appendStaleBlock), i.e. in the order this node actually completes
+    // validation of each block -- starts at 1 since the genesis element is seeded with 0.
+    private long _nextValidationSequence = 1L;
 
     public BlockchainImpl(BlockchainElement genesisBlock, int numberOfRequiredSecurityConfirmations) {
         _genesisBlock = genesisBlock;
         _numberOfRequiredSecurityConfirmations = numberOfRequiredSecurityConfirmations;
-        _longestChainsLastBlocks = new HashSet<>();
+        _longestChainsLastBlocks = new LinkedHashSet<>();
         _longestChainsLastBlocks.add(genesisBlock);
         _blockchainElementsMap = new HashMap<>();
         _blockchainElementsMap.put(genesisBlock.getBlock().getHash(), genesisBlock);
@@ -43,6 +50,14 @@ public class BlockchainImpl extends BlockchainNodeObject implements Blockchain {
     @Override
     public Set<Block> getLastBlocksOfLongestChains() {
         return _longestChainsLastBlocks.stream().map(BlockchainElement::getBlock).collect(Collectors.toSet());
+    }
+
+    @Override
+    public Block getPreferredTipOfLongestChains() {
+        return _longestChainsLastBlocks.stream()
+                .min(Comparator.comparingLong(BlockchainElement::getValidationSequence))
+                .map(BlockchainElement::getBlock)
+                .orElseThrow();
     }
 
     @Override
@@ -81,16 +96,28 @@ public class BlockchainImpl extends BlockchainNodeObject implements Blockchain {
     }
 
     private void appendIncludedBlock(Block block, BlockchainElement prev, long pos) {
-        BlockchainElement el = new BlockchainElement(block, prev, BlockchainElementType.Included, pos);
+        BlockchainElement el = new BlockchainElement(block, prev, BlockchainElementType.Included, pos, _nextValidationSequence++);
         _blockchainElementsMap.put(block.getHash(), el);
         _length = pos;
 
+        // AK_v2 A.2: the preferred tip just before this append (same rule as
+        // getPreferredTipOfLongestChains: earliest-validated longest tip), taken before the set changes.
+        BlockchainElement preferredBefore = _longestChainsLastBlocks.stream()
+                .min(Comparator.comparingLong(BlockchainElement::getValidationSequence))
+                .orElse(prev);
         _longestChainsLastBlocks.remove(prev);
-        HashSet<BlockchainElement> stale = new HashSet<>(_longestChainsLastBlocks);
+        LinkedHashSet<BlockchainElement> stale = new LinkedHashSet<>(_longestChainsLastBlocks);
         _longestChainsLastBlocks.clear();
         _longestChainsLastBlocks.add(el);
 
         logBlockAppended(block, pos, prev.getBlock(), BlockType.IncludedBlock);
+
+        if (!stale.isEmpty()) {
+            HashSet<BlockchainElement> replacedBranches = new HashSet<>(stale);
+            replacedBranches.add(prev);
+            BlockchainElement commonAncestor = commonAncestor(replacedBranches);
+            logChainReorganized(el, commonAncestor, stale, preferredBefore);
+        }
 
         for (BlockchainElement be : stale) {
             traverseAndChangeTypes(be, BlockchainElementType.Forking, BlockchainElementType.Stale);
@@ -100,7 +127,7 @@ public class BlockchainImpl extends BlockchainNodeObject implements Blockchain {
     }
 
     private void appendForkingBlock(Block block, BlockchainElement prev, long pos) {
-        BlockchainElement el = new BlockchainElement(block, prev, BlockchainElementType.Forking, pos);
+        BlockchainElement el = new BlockchainElement(block, prev, BlockchainElementType.Forking, pos, _nextValidationSequence++);
         _blockchainElementsMap.put(block.getHash(), el);
         _longestChainsLastBlocks.add(el);
 
@@ -113,7 +140,7 @@ public class BlockchainImpl extends BlockchainNodeObject implements Blockchain {
     }
 
     private void appendStaleBlock(Block block, BlockchainElement prev, long pos) {
-        BlockchainElement el = new BlockchainElement(block, prev, BlockchainElementType.Stale, pos);
+        BlockchainElement el = new BlockchainElement(block, prev, BlockchainElementType.Stale, pos, _nextValidationSequence++);
         _blockchainElementsMap.put(block.getHash(), el);
         logBlockAppended(block, pos, prev.getBlock(), BlockType.StaleBlock);
     }
@@ -137,10 +164,14 @@ public class BlockchainImpl extends BlockchainNodeObject implements Blockchain {
     }
 
     private BlockchainElement getForkOrigin() {
-        HashSet<BlockchainElement> elements = new HashSet<>();
-        long min = _longestChainsLastBlocks.stream().mapToLong(BlockchainElement::getPosition).min().orElse(0);
+        return commonAncestor(_longestChainsLastBlocks);
+    }
 
-        for (BlockchainElement be : _longestChainsLastBlocks) {
+    private BlockchainElement commonAncestor(Set<BlockchainElement> tips) {
+        HashSet<BlockchainElement> elements = new HashSet<>();
+        long min = tips.stream().mapToLong(BlockchainElement::getPosition).min().orElse(0);
+
+        for (BlockchainElement be : tips) {
             BlockchainElement cur = be;
             while (cur != null && cur.getPosition() > min) cur = cur.getPreviousBlockchainElement();
             if (cur != null) elements.add(cur);
@@ -184,6 +215,33 @@ public class BlockchainImpl extends BlockchainNodeObject implements Blockchain {
                 getSimulationContext().getSystemClock().getCurrentTime(), block, pos, prev, type));
     }
 
+    private void logChainReorganized(BlockchainElement newTip, BlockchainElement commonAncestor, Set<BlockchainElement> oldTips,
+                                     BlockchainElement preferredBefore) {
+        List<ChainReorganizedTraceEvent.ChainBlock> replacingChainBlocks = new ArrayList<>();
+        BlockchainElement cur = newTip;
+        while (cur != null && cur != commonAncestor) {
+            replacingChainBlocks.add(new ChainReorganizedTraceEvent.ChainBlock(cur.getBlock(), cur.getPosition()));
+            cur = cur.getPreviousBlockchainElement();
+        }
+        Collections.reverse(replacingChainBlocks);
+
+        _lastChainReorganization = new ChainReorganizedTraceEvent(
+                getSimulationContext().getSystemClock().getCurrentTime(),
+                newTip.getBlock(),
+                newTip.getPosition(),
+                commonAncestor.getBlock(),
+                commonAncestor.getPosition(),
+                oldTips.stream()
+                        .map(be -> new ChainReorganizedTraceEvent.OldCanonicalTip(be.getBlock(), be.getPosition()))
+                        .collect(Collectors.toSet()),
+                replacingChainBlocks,
+                preferredBefore.getBlock(),
+                preferredBefore.getPosition());
+
+        if (!getTraceEventLogger().isEventTypeEnabled(ChainReorganizedTraceEvent.EVENT_TYPE)) return;
+        getTraceEventLogger().logEvent(_lastChainReorganization);
+    }
+
     @Override
     public Set<Block> getBlocksAtPosition(long position) {
         if (position < INITIAL_BLOCKCHAIN_LENGTH) return Collections.emptySet();
@@ -193,6 +251,9 @@ public class BlockchainImpl extends BlockchainNodeObject implements Blockchain {
 
     @Override
     public long getLength() { return _length; }
+
+    @Override
+    public ChainReorganizedTraceEvent getLastChainReorganization() { return _lastChainReorganization; }
 
     @Override
     public Set<Block> getBlocks() {
