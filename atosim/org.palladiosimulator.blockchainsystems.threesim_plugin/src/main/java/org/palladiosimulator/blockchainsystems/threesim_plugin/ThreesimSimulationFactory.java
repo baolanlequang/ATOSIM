@@ -21,6 +21,7 @@ import org.palladiosimulator.blockchainsystems.threesim.simulation.AttackType;
 import org.palladiosimulator.blockchainsystems.threesim.simulation.ThreesimMonteCarloSimulation;
 import org.palladiosimulator.blockchainsystems.threesim.simulation.ThreesimSimulationParameters;
 import org.palladiosimulator.blockchainsystems.threesim.simulation.ThreesimSingleSimulation;
+import org.palladiosimulator.blockchainsystems.threesim.simulation.TransactionGenerationMode;
 
 import java.util.Collections;
 
@@ -77,6 +78,10 @@ public class ThreesimSimulationFactory implements SimulationFactory {
             };
 
             ThreesimSimulationParameters baseParams = new ThreesimSimulationParameters(
+                    // Eclipse launch-config path has no CSV row / config_id concept; seeding here
+                    // is still deterministic per (launch, replication), just not traceable back to
+                    // a sampling-pipeline config_id the way the standalone batch runner's is.
+                    "",
                     Double.parseDouble(configuration.getAttribute(ThreesimAttributes.FAILURE_THROUGHPUT_THRESHOLD, ThreesimAttributes.FAILURE_THROUGHPUT_THRESHOLD_DEFAULT)),
                     Double.parseDouble(configuration.getAttribute(ThreesimAttributes.SHANNON_ENTROPY_K, ThreesimAttributes.SHANNON_ENTROPY_K_DEFAULT)),
                     Double.parseDouble(configuration.getAttribute(ThreesimAttributes.NAKAMOTO_COEFFICIENT_THRESHOLD, ThreesimAttributes.NAKAMOTO_COEFFICIENT_THRESHOLD_DEFAULT)),
@@ -91,10 +96,13 @@ public class ThreesimSimulationFactory implements SimulationFactory {
                     Long.parseLong(configuration.getAttribute(ThreesimAttributes.TRANSACTION_B_ACCELERATION, ThreesimAttributes.TRANSACTION_B_ACCELERATION_DEFAULT)),
                     6,
                     Double.parseDouble(configuration.getAttribute(ThreesimAttributes.BLOCK_INTERVAL, ThreesimAttributes.BLOCK_INTERVAL_DEFAULT)),
-                    Double.parseDouble(configuration.getAttribute(ThreesimAttributes.PROPAGATION_DELAY, ThreesimAttributes.PROPAGATION_DELAY_DEFAULT)),
                     Integer.parseInt(configuration.getAttribute(ThreesimAttributes.NODE_DEGREE, ThreesimAttributes.NODE_DEGREE_DEFAULT)),
                     Integer.parseInt(configuration.getAttribute(ThreesimAttributes.MAX_BLOCK_SIZE, ThreesimAttributes.MAX_BLOCK_SIZE_DEFAULT)),
-                    Double.parseDouble(configuration.getAttribute(ThreesimAttributes.NETWORK_BANDWIDTH, ThreesimAttributes.NETWORK_BANDWIDTH_DEFAULT))
+                    Double.parseDouble(configuration.getAttribute(ThreesimAttributes.NETWORK_BANDWIDTH, ThreesimAttributes.NETWORK_BANDWIDTH_DEFAULT)),
+                    TransactionGenerationMode.valueOf(configuration.getAttribute(
+                            ThreesimAttributes.TRANSACTION_GENERATION_MODE, ThreesimAttributes.TRANSACTION_GENERATION_MODE_DEFAULT)),
+                    Boolean.parseBoolean(configuration.getAttribute(
+                            ThreesimAttributes.STATIC_VALIDATION_DELAY_ENABLED, ThreesimAttributes.STATIC_VALIDATION_DELAY_ENABLED_DEFAULT))
             );
 
             String attackModelPath = configuration.getAttribute(

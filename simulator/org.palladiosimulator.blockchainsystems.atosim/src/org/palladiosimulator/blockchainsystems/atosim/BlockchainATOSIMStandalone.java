@@ -20,6 +20,7 @@ import java.io.BufferedWriter;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.util.LinkedHashMap;
 import java.util.Map;
 
@@ -83,7 +84,17 @@ public class BlockchainATOSIMStandalone {
 
         var serializer = new ThreesimSimulationResultSerializer();
 
-        String simulationJson = serializer.serialize(result);
+        boolean writeChainReorganizationsAsCsv = Boolean.parseBoolean(
+                configuration.getOrDefault("writeChainReorganizationsAsCsv", "false"));
+
+        String simulationJson;
+        String chainReorganizationsCsv = null;
+        if (writeChainReorganizationsAsCsv) {
+            simulationJson = serializer.serialize(result, false);
+            chainReorganizationsCsv = serializer.serializeChainReorganizationsCsv(result);
+        } else {
+            simulationJson = serializer.serialize(result);
+        }
 
         var stopTime = System.nanoTime();
 
@@ -101,8 +112,11 @@ public class BlockchainATOSIMStandalone {
         finalResult.put("simulationTime", stopTime - startTime);
         finalResult.put("memoryUsed", memoryUsed);
 
+        // serializeNulls: keep null-valued keys (e.g. replicationDiagnostics' depth fields in failure and
+        // unresolved rounds). Without it Gson drops them, and the per-round objects lose keys the
+        // serializer writes on purpose.
         String jsonResult = new GsonBuilder()
-                .setPrettyPrinting()
+                .serializeNulls()
                 .create()
                 .toJson(finalResult);
 
@@ -110,8 +124,11 @@ public class BlockchainATOSIMStandalone {
             Path outputFile = createOutputPath(runId);
             Files.createDirectories(outputFile.getParent());
 
-            try (BufferedWriter writer = Files.newBufferedWriter(outputFile)) {
-                writer.write(jsonResult);
+            writeAtomically(outputFile, jsonResult);
+
+            if (chainReorganizationsCsv != null) {
+                Path chainReorganizationsFile = createChainReorganizationsCsvPath(runId);
+                writeAtomically(chainReorganizationsFile, chainReorganizationsCsv);
             }
 
             System.out.println("✔ Result saved: " + outputFile.toAbsolutePath());
@@ -122,12 +139,40 @@ public class BlockchainATOSIMStandalone {
     }
 
 /**
+ * Writes content to a temp file in the same directory, flushes and closes it, then
+ * atomically renames it into place. A process kill mid-write (e.g. a SLURM OOM or
+ * time-limit SIGKILL, which bypasses try-with-resources entirely) then leaves at worst a
+ * stray ".tmp" file -- never a truncated result_run_*.json -- since ATOMIC_MOVE is
+ * guaranteed all-or-nothing by the filesystem, unlike writing straight to the final path.
+ */
+    private void writeAtomically(Path targetFile, String content) throws IOException {
+        Path tmpFile = targetFile.resolveSibling(targetFile.getFileName() + ".tmp");
+        try (BufferedWriter writer = Files.newBufferedWriter(tmpFile)) {
+            writer.write(content);
+        }
+        Files.move(tmpFile, targetFile, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+    }
+
+/**
  * Builds a unique, human-readable result filename per configuration.
  * Keeps results colocated with the corresponding model folder.
  */
 
     private Path createOutputPath(int runId) {
         return outputDir.resolve("result_run_" + runId + ".json");
+    }
+
+/**
+ * By default, chainReorganizations is embedded directly in result_run_<runId>.json (see
+ * ThreesimJsonSerializer). Only when the writeChainReorganizationsAsCsv config.json flag is set
+ * to "true" is it written as this sibling CSV file instead (see
+ * ThreesimChainReorganizationsCsvSerializer) -- useful at production scale, where the embedded
+ * form dominates JSON file size. result_run_<runId>.json always carries the cheap per-round
+ * chainReorganizationDepths summary either way.
+ */
+
+    private Path createChainReorganizationsCsvPath(int runId) {
+        return outputDir.resolve("result_run_" + runId + ".chainReorganizations.csv");
     }
 
     private boolean initStandalone() {
@@ -169,6 +214,11 @@ public class BlockchainATOSIMStandalone {
                         configuration.getOrDefault(
                                 "numberOfMonteCarloRounds", "1"));
 
+        int monteCarloParallelism =
+                Integer.parseInt(
+                        configuration.getOrDefault(
+                                "monteCarloParallelism", "0"));
+
         String blockchainSystemModelFilePath =
                 configuration.getOrDefault(
                         "blockchainSystemModelFilePath", "");
@@ -177,6 +227,7 @@ public class BlockchainATOSIMStandalone {
                 ? new MonteCarloSimulationParameters(
                 maxAllowedBlockchainLength,
                 numberOfMonteCarloRounds,
+                monteCarloParallelism,
                 blockchainSystemModelFilePath)
                 : new SingleSimulationParameters(
                 maxAllowedBlockchainLength,

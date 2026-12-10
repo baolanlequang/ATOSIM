@@ -83,6 +83,7 @@ public class AttackModelMapper {
         }
 
         return new ThreesimSimulationParameters(
+                base.getConfigId(),
                 base.getFailureThroughputThreshold(),
                 base.getShannonEntropyK(),
                 base.getNakamotoCoefficientThreshold(),
@@ -97,10 +98,11 @@ public class AttackModelMapper {
                 deltaB,
                 base.getConfirmationDepth(),
                 base.getBlockInterval(),
-                base.getPropagationDelay(),
                 base.getNodeDegree(),
                 base.getMaxBlockSize(),
-                base.getNetworkBandwidth()
+                base.getNetworkBandwidth(),
+                base.getTransactionGenerationMode(),
+                base.isStaticValidationDelayEnabled()
         );
     }
 

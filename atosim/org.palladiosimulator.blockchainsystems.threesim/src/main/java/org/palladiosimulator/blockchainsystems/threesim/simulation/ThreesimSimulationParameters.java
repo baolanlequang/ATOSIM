@@ -5,6 +5,7 @@ import java.util.Set;
 
 public class ThreesimSimulationParameters {
 
+    private final String configId;
     private final double failureThroughputThreshold;
     private final double shannonEntropyK;
     private final double nakamotoCoefficientThreshold;
@@ -19,12 +20,15 @@ public class ThreesimSimulationParameters {
     private final long deltaB;
     private final int confirmationDepth;
     private final double blockInterval;
-    private final double propagationDelay;
     private final int nodeDegree;
     private final int maxBlockSize;
     private final double networkBandwidth;
+    private final TransactionGenerationMode transactionGenerationMode;
+    private final boolean staticValidationDelayEnabled;
+    private final PostResolutionAttackerBehaviour postResolutionAttackerBehaviour;
 
     public ThreesimSimulationParameters(
+            String configId,
             double failureThroughputThreshold,
             double shannonEntropyK,
             double nakamotoCoefficientThreshold,
@@ -39,11 +43,45 @@ public class ThreesimSimulationParameters {
             long deltaB,
             int confirmationDepth,
             double blockInterval,
-            double propagationDelay,
             int nodeDegree,
             int maxBlockSize,
-            double networkBandwidth
+            double networkBandwidth,
+            TransactionGenerationMode transactionGenerationMode,
+            boolean staticValidationDelayEnabled
     ) {
+        this(configId, failureThroughputThreshold, shannonEntropyK, nakamotoCoefficientThreshold,
+                reliabilityObservationTimespan, attackType, combinedAttackEnabled, secondaryAttackType, attackerNodeIds,
+                attackerHashPower, gamma, deltaA, deltaB, confirmationDepth, blockInterval, nodeDegree, maxBlockSize,
+                networkBandwidth, transactionGenerationMode, staticValidationDelayEnabled,
+                PostResolutionAttackerBehaviour.HONEST);
+    }
+
+    public ThreesimSimulationParameters(
+            String configId,
+            double failureThroughputThreshold,
+            double shannonEntropyK,
+            double nakamotoCoefficientThreshold,
+            double reliabilityObservationTimespan,
+            AttackType attackType,
+            boolean combinedAttackEnabled,
+            AttackType secondaryAttackType,
+            Set<String> attackerNodeIds,
+            double attackerHashPower,
+            double gamma,
+            long deltaA,
+            long deltaB,
+            int confirmationDepth,
+            double blockInterval,
+            int nodeDegree,
+            int maxBlockSize,
+            double networkBandwidth,
+            TransactionGenerationMode transactionGenerationMode,
+            boolean staticValidationDelayEnabled,
+            PostResolutionAttackerBehaviour postResolutionAttackerBehaviour
+    ) {
+        this.postResolutionAttackerBehaviour = postResolutionAttackerBehaviour != null
+                ? postResolutionAttackerBehaviour : PostResolutionAttackerBehaviour.HONEST;
+        this.configId = configId != null ? configId : "";
         this.failureThroughputThreshold = failureThroughputThreshold;
         this.shannonEntropyK = shannonEntropyK;
         this.nakamotoCoefficientThreshold = nakamotoCoefficientThreshold;
@@ -58,12 +96,15 @@ public class ThreesimSimulationParameters {
         this.deltaB = deltaB;
         this.confirmationDepth = confirmationDepth;
         this.blockInterval = blockInterval;
-        this.propagationDelay = propagationDelay;
         this.nodeDegree = nodeDegree;
         this.maxBlockSize = maxBlockSize;
         this.networkBandwidth = networkBandwidth;
+        this.transactionGenerationMode =
+                transactionGenerationMode != null ? transactionGenerationMode : TransactionGenerationMode.MEMPOOL;
+        this.staticValidationDelayEnabled = staticValidationDelayEnabled;
     }
 
+    public String getConfigId() { return configId; }
     public double getFailureThroughputThreshold() { return failureThroughputThreshold; }
     public double getShannonEntropyK() { return shannonEntropyK; }
     public double getNakamotoCoefficientThreshold() { return nakamotoCoefficientThreshold; }
@@ -78,8 +119,10 @@ public class ThreesimSimulationParameters {
     public long getDeltaB() { return deltaB; }
     public int getConfirmationDepth() { return confirmationDepth; }
     public double getBlockInterval() { return blockInterval; }
-    public double getPropagationDelay() { return propagationDelay; }
     public int getNodeDegree() { return nodeDegree; }
     public int getMaxBlockSize() { return maxBlockSize; }
     public double getNetworkBandwidth() { return networkBandwidth; }
+    public TransactionGenerationMode getTransactionGenerationMode() { return transactionGenerationMode; }
+    public boolean isStaticValidationDelayEnabled() { return staticValidationDelayEnabled; }
+    public PostResolutionAttackerBehaviour getPostResolutionAttackerBehaviour() { return postResolutionAttackerBehaviour; }
 }
